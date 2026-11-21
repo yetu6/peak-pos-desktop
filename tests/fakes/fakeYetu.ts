@@ -9,7 +9,9 @@
  * - the sign-in kit (Plan C Task 2) lists the till's people with their till copy,
  *   needs the device credential (401 once the till is revoked), and is 404 on an old
  *   Yetu or 503 without a signer;
- * - the menu has an ETag for each role and answers If-None-Match with 304.
+ * - the menu has an ETag for each role and answers If-None-Match with 304; behind
+ *   Yetu's edge (zstd/gzip) the tag comes back weak, W/"…" (Task 3), and only that
+ *   exact string matches.
  * The kit's PIN copy here is "fake-copy:<pin>": tests/fakes/fakeSignInKit.ts checks it.
  */
 
@@ -72,7 +74,11 @@ function base64Url(text: string): string {
 
 export function createFakeYetu(
   people: FakePerson[],
-  { now = Date.now, sessionLifeMs = SESSION_LIFE_MS }: { now?: () => number; sessionLifeMs?: number } = {},
+  {
+    now = Date.now,
+    sessionLifeMs = SESSION_LIFE_MS,
+    weakTags = false,
+  }: { now?: () => number; sessionLifeMs?: number; weakTags?: boolean } = {},
 ) {
   const staff = new Map(people.map((person) => [person.staffId, { failedAttempts: 0, pinVersion: 1, ...person }]));
   const challenges = new Map<string, { expiresAtMs: number; used: boolean }>();
@@ -207,7 +213,7 @@ export function createFakeYetu(
     }
     const person = staff.get(who.staffId!)!;
     if (path === "/api/v1/pos/catalog") {
-      const tag = `"menu-${menuVersion}-${person.roleCode}"`;
+      const tag = `${weakTags ? "W/" : ""}"menu-${menuVersion}-${person.roleCode}"`;
       if (headers.get("If-None-Match") === tag) return new Response(null, { status: 304, headers: { ETag: tag } });
       return answer(
         {

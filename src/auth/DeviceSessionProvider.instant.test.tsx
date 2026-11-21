@@ -90,9 +90,18 @@ function offlineParts(): OfflineAuthority {
 }
 
 async function startTill(
-  options: { people?: FakePerson[]; placeKnown?: boolean; kitRoute?: "kit" | "old-yetu" | "no-signer"; sessionLifeMs?: number } = {},
+  options: {
+    people?: FakePerson[];
+    placeKnown?: boolean;
+    kitRoute?: "kit" | "old-yetu" | "no-signer";
+    sessionLifeMs?: number;
+    weakTags?: boolean;
+  } = {},
 ) {
-  const yetu = createFakeYetu((options.people ?? PEOPLE).map((person) => ({ ...person })), { sessionLifeMs: options.sessionLifeMs });
+  const yetu = createFakeYetu((options.people ?? PEOPLE).map((person) => ({ ...person })), {
+    sessionLifeMs: options.sessionLifeMs,
+    weakTags: options.weakTags,
+  });
   if (options.kitRoute) yetu.setKitRoute(options.kitRoute);
   vi.stubGlobal("fetch", yetu.fetch);
   const kit = createFakeSignInKit(TERMINAL_ID);
@@ -532,6 +541,21 @@ describe("8. the menu", () => {
     expect(first.ifNoneMatch).toBeNull();
     expect(again.ifNoneMatch).toBe('"menu-1-WAITER"');
     expect(again.staffId).toBe("baraka");
+    await settle();
+    expect(queryClient.getQueryData(["pos", "catalog", PROPERTY_ID, OUTLET_ID])).toBe(firstMenu);
+  });
+
+  // fbc-peak Task 3: behind Yetu's edge the tag is weak (encode zstd gzip). It goes back exactly as it came.
+  it("sends a weak tag back exactly as Yetu gave it, W/ and quotes, and its 304 keeps the menu", async () => {
+    const { yetu, queryClient } = await startTill({ weakTags: true });
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    await waitFor(() => expect(screen.getByTestId("menu")).toHaveTextContent("Bar menu 1"));
+    const firstMenu = queryClient.getQueryData(["pos", "catalog", PROPERTY_ID, OUTLET_ID]);
+    switchStaff();
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/catalog").length).toBe(2));
+    expect(yetu.calls("/api/v1/pos/catalog")[1].ifNoneMatch).toBe('W/"menu-1-WAITER"');
     await settle();
     expect(queryClient.getQueryData(["pos", "catalog", PROPERTY_ID, OUTLET_ID])).toBe(firstMenu);
   });

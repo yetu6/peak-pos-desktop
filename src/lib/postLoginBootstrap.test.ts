@@ -49,6 +49,16 @@ describe("production POS post-login bootstrap", () => {
     }
   });
 
+  // fbc-peak Task 3: behind Yetu's edge the tag is weak; it is kept exactly as it came, to be sent back.
+  it("keeps the menu's ETag exactly as Yetu sent it, a weak one included", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ outletId: "outlet-1", outletName: "Main Bar", products: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", ETag: 'W/"9f2c1e"' },
+    })));
+    const result = await bootstrapOperationalSession("https://peak.example", session);
+    expect(result.catalogEtag).toBe('W/"9f2c1e"');
+  });
+
   it("rejects catalog authority that does not match the authenticated outlet", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => String(input).endsWith("/catalog")
       ? json({ outletId: "other-outlet", outletName: "Wrong Bar", products: [] })
