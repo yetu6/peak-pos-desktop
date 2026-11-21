@@ -180,7 +180,7 @@ describe("DeviceSessionProvider", () => {
         .map(([url]) => String(url))
         .filter((url) => !url.includes("/heartbeat") && !url.includes("/roster/events")),
     ).toEqual([
-      "http://peak.test/api/v1/pos/device/challenges",
+      // The lock screen's challenge (with its names) is the one the sign-in signs: one round trip (Plan C).
       "http://peak.test/api/v1/pos/device/challenges",
       "http://peak.test/api/v1/pos/sessions",
       "http://peak.test/api/v1/pos/catalog",
@@ -420,7 +420,7 @@ describe("DeviceSessionProvider", () => {
 
   // Owner, 2026-10-25: a new waiter appears at the till "immediately real-time
   // ... not manually but auto", not at the next 30-second refresh.
-  it("reads the names again as soon as Yetu says they changed, and stops listening once someone signs in", async () => {
+  it("reads the names again as soon as Yetu says they changed, and keeps listening once someone signs in", async () => {
     const keys = await generateDeviceKeyPair();
     const store = memoryStore(
       JSON.stringify({ ...keys, deviceCode: "dev_abc", terminalId: "terminal-1", deviceCredential: "device-secret", approved: true, terminalName: "Bar 1" }),
@@ -459,11 +459,23 @@ describe("DeviceSessionProvider", () => {
     await waitFor(() => expect(screen.getByTestId("roster")).toHaveTextContent("Neema Mollel"));
     expect(challenges.mock.calls.length).toBe(readsBefore + 1);
 
-    // Signed in: the sign-in screen is gone, and so is its line to Yetu.
+    // Signed in: the line to Yetu stays open (Plan C: the sign-in kit follows the office at once),
+    // and the names are kept current for the next person.
     expect(streams[0].signal?.aborted).toBe(false);
     await userEvent.click(screen.getByTestId("unlock"));
     await waitFor(() => expect(screen.getByTestId("shell")).toHaveTextContent("OPERATIONAL"));
-    expect(streams[0].signal?.aborted).toBe(true);
+    expect(streams[0].signal?.aborted).toBe(false);
+    expect(streams).toHaveLength(1);
+    const readsSignedIn = challenges.mock.calls.length;
+    staff.push({ id: "00003", displayName: "Grace Mushi", needsSetup: true });
+    act(() => streamController.enqueue(new TextEncoder().encode("event: roster\ndata: {}\n\n")));
+    await waitFor(() => expect(challenges.mock.calls.length).toBe(readsSignedIn + 1));
+
+    // Locked again: still the same line.
+    await userEvent.click(screen.getByTestId("switch"));
+    await waitFor(() => expect(screen.getByTestId("shell")).toHaveTextContent("PAIRED_LOCKED"));
+    expect(streams).toHaveLength(1);
+    expect(streams[0].signal?.aborted).toBe(false);
   });
 
   // 2026-10-20, Bahari's lock screen: the till coming to the front fires focus

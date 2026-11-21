@@ -1,6 +1,6 @@
 import { devIdentityFromEnv, type DevIdentity } from "./env";
 import { getApiBaseUrl } from "./peakConfig";
-import { getOperationalSession } from "./operationalSession";
+import { sessionForRequest, sessionRefused, type SentUnder } from "./operationalSession";
 import { restRequestHeaders } from "./restAuth";
 import { yetuFetch } from "./yetuFetch";
 
@@ -26,7 +26,9 @@ async function request<T>(method: string, path: string, options: Record<string, 
     const encoded = params.toString();
     if (encoded) resolvedPath += `?${encoded}`;
   }
-  const headers = { ...restRequestHeaders(getOperationalSession(), tryDevIdentity()), ...options.headers };
+  // Made just after the PIN, a request waits for Yetu's session (and is dropped if the sign-in ends instead).
+  const sentUnder = await sessionForRequest();
+  const headers = { ...restRequestHeaders(sentUnder?.session ?? null, tryDevIdentity()), ...options.headers };
   const response = await yetuFetch(`${getApiBaseUrl()}${resolvedPath}`, {
     method,
     headers,
@@ -36,9 +38,22 @@ async function request<T>(method: string, path: string, options: Record<string, 
   // Yetu writes refusals as application/problem+json: JSON too. Read as text,
   // a refusal lost its code on the way to the screen's words.
   const json = /application\/([\w.-]+\+)?json/.test(contentType);
+  // 304: the copy the till sent the tag of is still Yetu's (If-None-Match); the caller keeps it.
+  if (response.status === 304) return { response };
   const payload = response.status === 204 ? undefined : json ? await response.json() : await response.text();
+  noteSessionEnded(sentUnder, response.status, payload);
   if (!response.ok) return { error: withRetryAfter(payload ?? response.statusText, response), response };
   return { data: payload as T, response };
+}
+
+/**
+ * A 401 on any request sent with a session: Yetu has ended that session
+ * (the person was removed or locked, their PIN changed, the till revoked).
+ * The device session signs them out in Yetu's words. Only the sign-in the
+ * request went out under is ended, never someone who has signed in since.
+ */
+export function noteSessionEnded(sentUnder: SentUnder | null, status: number, problem: unknown): void {
+  if (status === 401 && sentUnder) sessionRefused(sentUnder, problem);
 }
 
 /** A 429 keeps how long Yetu asked the till to wait (its Retry-After, in seconds). */

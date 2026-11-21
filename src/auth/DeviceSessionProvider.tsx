@@ -8,7 +8,19 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ROSTER_REFRESH_SECONDS } from "../access/accessSettings";
+import {
+  CHALLENGE_REUSE_MIN_LEFT_MS,
+  KEPT_SESSION_MIN_LEFT_MS,
+  ROSTER_REFRESH_SECONDS,
+  SIGN_IN_KIT_REFRESH_MS,
+} from "../access/accessSettings";
+import {
+  kitPinLockedWords,
+  kitPinRejectedWords,
+  SIGNED_OUT_NO_ANSWER,
+  SIGNED_OUT_TOO_MANY,
+  signedOutWords,
+} from "../access/accessWords";
 import { applyOpsTokenToBridge } from "../lib/applyOpsToken";
 import { usesRealtimeBridge } from "../lib/peakSocket";
 import {
@@ -30,8 +42,16 @@ import {
   StaffNewPinRefusedError,
   StaffPinSetupRequiredError,
   StaffSetupCodeExpiredError,
+  type DeviceChallenge,
   type RosterEntry,
 } from "../lib/deviceAuth";
+import {
+  fetchSignInKit,
+  loadNativeSignInKit,
+  type SignInKitStore,
+  type SignInResult,
+} from "../lib/signInKit";
+import { yetuFetch } from "../lib/yetuFetch";
 import { followRosterStream } from "../lib/rosterStream";
 import { generateDeviceKeyPair, rawPublicKeyB64Url } from "../lib/deviceCrypto";
 import {
@@ -49,14 +69,20 @@ import { useQueryClient } from "@tanstack/react-query";
 import { REALTIME_BRIDGE_URL } from "../lib/env";
 import { getApiBaseUrl, loadPeakApiUrl, savePeakApiUrl } from "../lib/peakConfig";
 import {
+  beginPendingSignIn,
   clearOperationalSession,
+  confirmPendingSignIn,
   getOperationalSession,
+  isPendingSignIn,
+  onSignInEnded,
+  SERVER_SESSION_WAIT_MS,
   SessionExpiredError,
   setOperationalSession,
   type OperationalSession,
+  type PendingSignIn,
 } from "../lib/operationalSession";
 import { bootstrapOperationalSession, prepareOfflineStart } from "../lib/postLoginBootstrap";
-import { keepSignInCatalog } from "../hooks/usePosData";
+import { forgetPersonData, hasKeptCatalog, keepSignInCatalog, revalidateCatalog } from "../hooks/usePosData";
 import type { POSCatalog } from "../lib/posContracts";
 import {
   loadNativeOfflineAuthority,
@@ -103,6 +129,11 @@ export interface DeviceSessionValue {
   shell: AppShellState;
   identity: DeviceIdentityRecord | null;
   session: OperationalSession | null;
+  /**
+   * The till opened on its own check of the PIN and Yetu's session is still
+   * on its way (Plan C). Requests wait for it; realtime connects once it is in.
+   */
+  serverSessionPending: boolean;
   error: string | null;
   saveApiUrl: (url: string) => Promise<void>;
   startPairing: () => Promise<void>;
@@ -151,6 +182,8 @@ export interface DeviceSessionProviderProps {
   deviceAuthority?: DeviceAuthority;
   offlineAuthority?: OfflineAuthority;
   localPosCore?: LocalPosCore;
+  /** The till's sign-in kit (Plan C); the native store in the till, a test's own elsewhere. */
+  signInKit?: SignInKitStore;
 }
 
 /** Pairing contract: 2s for the first 60s, then 5s, never slower than 15s. */
@@ -172,11 +205,13 @@ export function DeviceSessionProvider({
   deviceAuthority,
   offlineAuthority,
   localPosCore,
+  signInKit,
 }: DeviceSessionProviderProps) {
   const queryClient = useQueryClient();
   const [phase, setPhase] = useState<DevicePhase>("bootstrapping");
   const [identity, setIdentity] = useState<DeviceIdentityRecord | null>(null);
   const [session, setSession] = useState<OperationalSession | null>(null);
+  const [serverSessionPending, setServerSessionPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [apiUrl, setApiUrl] = useState<string | null>(baseUrl ?? null);
   const [keyStorageWarning, setKeyStorageWarning] = useState<string | null>(null);
@@ -190,6 +225,11 @@ export function DeviceSessionProvider({
   const authorityRef = useRef<DeviceAuthority | null>(deviceAuthority ?? null);
   const offlineAuthorityRef = useRef<OfflineAuthority | null>(offlineAuthority ?? null);
   const localPosCoreRef = useRef<LocalPosCore | null>(localPosCore ?? null);
+  const signInKitRef = useRef<SignInKitStore | null>(signInKit ?? null);
+  // Each person's own Yetu session on this till, for switching back (in memory only, never stored).
+  const keptSessions = useRef(new Map<string, OperationalSession>());
+  // The challenge the lock screen fetched with its names: the next sign-in signs it.
+  const lockChallenge = useRef<DeviceChallenge | null>(null);
   identityRef.current = identity;
 
   const peakUrl = baseUrl ?? apiUrl ?? getApiBaseUrl();
@@ -222,7 +262,9 @@ export function DeviceSessionProvider({
     clearExpiry();
     clearOperationalSession();
     setSession(null);
-    queryClient.clear();
+    setServerSessionPending(false);
+    // Orders, approvers and the shift were read for the person leaving; the menu stays (Plan C).
+    forgetPersonData(queryClient);
     void offlineAuthorityRef.current?.clearStaffSession().catch(() => undefined);
     void applyOpsToken("").catch(() => undefined);
   }, [applyOpsToken, clearExpiry, queryClient]);
@@ -263,7 +305,8 @@ export function DeviceSessionProvider({
 		const terminalId = current.terminalId ?? current.deviceCode;
 		const credential = current.deviceCredential ?? current.deviceCode;
 		if (!terminalId || !credential) { setRoster([]); return; }
-    const { staff: online, place } = await fetchLockScreen(peakUrl, terminalId, credential);
+    const { staff: online, place, challenge } = await fetchLockScreen(peakUrl, terminalId, credential);
+    if (challenge) lockChallenge.current = challenge;
     // The names as Yetu has them now: a till renamed in Yetu shows its new name here (F-252).
     const latest = identityRef.current;
     if (
@@ -313,22 +356,81 @@ export function DeviceSessionProvider({
     };
   }, [phase, refreshRoster]);
 
-  // And as soon as Yetu says the list changed (owner, 2026-10-25), while the
-  // till stays on this screen. The refresh above remains the fallback.
+  /**
+   * Asks Yetu for the till's sign-in kit and installs it (Plan C). A kit Yetu
+   * refuses to give for a revoked till (401) is cleared: nobody is then signed
+   * in on the till's own check. Any other failure (no network, an older Yetu
+   * without the kit, one that signs no kits) keeps the kit the till has. One
+   * fetch at a time; one asked for meanwhile runs once more after it, so a
+   * change Yetu announced during a fetch is never missed.
+   */
+  const kitInFlight = useRef<Promise<void> | null>(null);
+  const kitAgain = useRef(false);
+  const fetchKit = useCallback(async () => {
+    const kit = signInKitRef.current;
+    const current = identityRef.current;
+    const terminalId = current?.terminalId ?? current?.deviceCode;
+    const credential = current?.deviceCredential ?? current?.deviceCode;
+    if (!kit || !current?.approved || !terminalId || !credential) return;
+    try {
+      const fetched = await fetchSignInKit(kit, { baseUrl: peakUrl, terminalId, deviceCredential: credential }, yetuFetch);
+      if (fetched.kind === "not-paired") {
+        await kit.clear();
+        keptSessions.current.clear();
+        return;
+      }
+      // Installed, or refused as old or untrusted: either way the till keeps a kit it can trust.
+      await kit.install(fetched.kit);
+    } catch {
+      // The kit the till has stays.
+    }
+  }, [peakUrl]);
+  const refreshKit = useCallback((): Promise<void> => {
+    if (kitInFlight.current) {
+      kitAgain.current = true;
+      return kitInFlight.current;
+    }
+    const run = async () => {
+      do {
+        kitAgain.current = false;
+        await fetchKit();
+      } while (kitAgain.current);
+    };
+    kitInFlight.current = run().finally(() => {
+      kitInFlight.current = null;
+    });
+    return kitInFlight.current;
+  }, [fetchKit]);
+
+  // And as soon as Yetu says the list changed (owner, 2026-10-25). Plan C:
+  // also while somebody is signed in, so the kit follows the office (a person
+  // removed, a new PIN) at once. The refresh above remains the fallback.
   const streamTerminalId = identity?.terminalId ?? identity?.deviceCode;
   const streamCredential = identity?.deviceCredential ?? identity?.deviceCode;
+  const tillUp = (phase === "locked" || phase === "ready") && Boolean(identity?.approved && streamTerminalId && streamCredential);
   useEffect(() => {
-    if (phase !== "locked" || !identity?.approved || !streamTerminalId || !streamCredential) return;
+    if (!tillUp || !streamTerminalId || !streamCredential) return;
     const controller = new AbortController();
     void followRosterStream({
       baseUrl: peakUrl,
       terminalId: streamTerminalId,
       deviceCredential: streamCredential,
-      onRoster: () => void refreshRoster(),
+      onRoster: () => {
+        void refreshRoster();
+        void refreshKit();
+      },
       signal: controller.signal,
     });
     return () => controller.abort();
-  }, [identity?.approved, peakUrl, phase, refreshRoster, streamCredential, streamTerminalId]);
+  }, [peakUrl, refreshKit, refreshRoster, streamCredential, streamTerminalId, tillUp]);
+
+  // The kit at each start of the till, and every SIGN_IN_KIT_REFRESH_MS while it runs.
+  useEffect(() => {
+    if (!tillUp) return;
+    void refreshKit();
+    const timer = window.setInterval(() => void refreshKit(), SIGN_IN_KIT_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [refreshKit, tillUp]);
 
   useEffect(() => {
     let cancelled = false;
@@ -356,6 +458,11 @@ export function DeviceSessionProvider({
       setIdentity(record);
       if (record.approved && (record.terminalId || record.deviceCode) && (record.deviceCredential || record.deviceCode)) {
         if (!store) {
+          try {
+            signInKitRef.current ??= await loadNativeSignInKit();
+          } catch {
+            // No kit: every sign-in goes to Yetu, as before Plan C.
+          }
           try {
             offlineAuthorityRef.current ??= await loadNativeOfflineAuthority();
             setOfflineEligibility(
@@ -463,6 +570,7 @@ export function DeviceSessionProvider({
       if (binding) {
         offlineAuthorityRef.current ??= await loadNativeOfflineAuthority();
         await offlineAuthorityRef.current.bindTerminal(binding);
+        signInKitRef.current ??= await loadNativeSignInKit().catch(() => null);
         setOfflineEligibility(
           await offlineAuthorityRef.current.eligibilityStatus(),
         );
@@ -519,10 +627,18 @@ export function DeviceSessionProvider({
     }
   }, [markApproved, peakUrl, persist]);
 
+  /** The till is no longer this pairing's: nobody it knew signs in on its own check or with a kept session. */
+  const forgetPairedPeople = useCallback(() => {
+    keptSessions.current.clear();
+    lockChallenge.current = null;
+    void signInKitRef.current?.clear().catch(() => undefined);
+  }, []);
+
   const resetPairing = useCallback(async () => {
     const current = identityRef.current;
     if (!current) return;
     clearStaffAuthority();
+    forgetPairedPeople();
     await persist({
       privateKeyPkcs8: current.privateKeyPkcs8,
       publicKeySpki: current.publicKeySpki,
@@ -532,7 +648,7 @@ export function DeviceSessionProvider({
     setRoster([]);
     setError(null);
     setPhase("unpaired");
-  }, [clearStaffAuthority, persist]);
+  }, [clearStaffAuthority, forgetPairedPeople, persist]);
 
   useEffect(() => {
     if (phase !== "waiting") return;
@@ -651,21 +767,60 @@ export function DeviceSessionProvider({
     }
   }, [peakUrl]);
 
+  /** The lock screen's challenge, once, while it has time left (one round trip after the PIN instead of two). */
+  const takeLockChallenge = useCallback((): DeviceChallenge | undefined => {
+    const challenge = lockChallenge.current;
+    lockChallenge.current = null;
+    if (!challenge || Date.parse(challenge.expiresAt) - Date.now() < CHALLENGE_REUSE_MIN_LEFT_MS) return undefined;
+    return challenge;
+  }, []);
+
+  /** What the till keeps from a session Yetu gave: its names, and where it sells (for the next sign-in on the kit). */
+  const rememberPlace = useCallback(
+    async (next: OperationalSession) => {
+      const latest = identityRef.current;
+      if (!latest) return;
+      await persist({
+        ...latest,
+        approved: true,
+        pairing: undefined,
+        mode: next.mode ?? latest.mode,
+        prepStations: next.prepStations ?? latest.prepStations,
+        terminalName: next.terminalName ?? latest.terminalName,
+        propertyName: next.propertyName ?? latest.propertyName,
+        outletName: next.outletName ?? latest.outletName,
+        propertyId: next.propertyId,
+        outletId: next.outletId,
+        tenantId: next.tenantId,
+      });
+    },
+    [persist],
+  );
+
   /**
    * Opens the till for the person Yetu has just signed in. The till opens once
    * the menu is read (2026-11-05: at Casanova it opened about 11 s after the
    * PIN, waiting for everything else); getting ready for offline with `ownPin`
-   * finishes behind it, in readyForOffline. `chosePin`: they chose their PIN
-   * just now, so the list loses its "New".
+   * finishes behind it, in readyForOffline. A menu kept from an earlier
+   * sign-in is not waited for: it is asked for again behind the open till,
+   * with its tag (Plan C). `chosePin`: they chose their PIN just now, so the
+   * list loses its "New".
    */
   const enterTill = useCallback(
-    async (current: DeviceIdentityRecord, next: OperationalSession, ownPin: string, chosePin: boolean) => {
+    async (next: OperationalSession, ownPin: string, chosePin: boolean) => {
       if (!store) {
         offlineAuthorityRef.current ??= await loadNativeOfflineAuthority();
         localPosCoreRef.current ??= await loadLocalPosCore();
       }
-      const bootstrap = await bootstrapOperationalSession(peakUrl, next);
-      keepSignInCatalog(queryClient, next.propertyId, next.outletId, bootstrap.catalog as unknown as POSCatalog);
+      if (hasKeptCatalog(queryClient, next.propertyId, next.outletId)) {
+        revalidateCatalog(queryClient);
+      } else {
+        const bootstrap = await bootstrapOperationalSession(peakUrl, next);
+        keepSignInCatalog(queryClient, next.propertyId, next.outletId, bootstrap.catalog as unknown as POSCatalog, {
+          etag: bootstrap.catalogEtag,
+          permissions: next.permissions,
+        });
+      }
       try {
         await applyOpsToken(next.token);
       } catch {
@@ -673,80 +828,182 @@ export function DeviceSessionProvider({
       }
       setOperationalSession(next);
       setSession(next);
-      await persist({
-        ...current,
-        approved: true,
-        pairing: undefined,
-        mode: next.mode ?? current.mode,
-        prepStations: next.prepStations ?? current.prepStations,
-        terminalName: next.terminalName ?? current.terminalName,
-        propertyName: next.propertyName ?? current.propertyName,
-        outletName: next.outletName ?? current.outletName,
-      });
+      setServerSessionPending(false);
+      keptSessions.current.set(next.staffId, next);
+      await rememberPlace(next);
       armExpiry(next);
       setPhase("ready");
       if (chosePin) void refreshRoster();
+      // Yetu saw this PIN just now: the kit gets this person's copy of it (and a stale one is replaced).
+      void refreshKit();
       void readyForOffline(next, ownPin);
     },
-    [applyOpsToken, armExpiry, peakUrl, persist, queryClient, readyForOffline, refreshRoster, store],
+    [applyOpsToken, armExpiry, peakUrl, queryClient, readyForOffline, refreshKit, refreshRoster, rememberPlace, store],
   );
 
-  const unlock = useCallback(
-    async (staffNumber: string, pin: string, newPin?: string): Promise<UnlockOutcome | undefined> => {
-      const current = identityRef.current;
-		if (!current || !(current.terminalId || current.deviceCode) || !(current.deviceCredential || current.deviceCode)) return undefined;
-      clearStaffAuthority();
-      setError(null);
+  /** How this till proves itself to Yetu at a sign-in. */
+  const deviceProof = useCallback(
+    async (current: DeviceIdentityRecord) => {
+      if (!current.privateKeyPkcs8) {
+        authorityRef.current ??= await loadNativeDeviceAuthority();
+      }
+      return {
+        baseUrl: peakUrl,
+        deviceCode: current.deviceCode,
+        terminalId: current.terminalId ?? current.deviceCode,
+        deviceCredential: current.deviceCredential ?? current.deviceCode,
+        privateKeyPkcs8: current.privateKeyPkcs8,
+        signChallenge: current.privateKeyPkcs8 ? undefined : authorityRef.current?.signChallenge,
+        previouslyApproved: current.approved === true,
+      };
+    },
+    [peakUrl],
+  );
+
+  /** Yetu no longer trusts this till: it forgets its pairing and asks to be paired again. */
+  const unpairRevoked = useCallback(
+    async (current: DeviceIdentityRecord, err: unknown) => {
+      forgetPairedPeople();
+      await persist({
+        ...current,
+        approved: false,
+        deviceCode: undefined,
+        terminalId: undefined,
+        deviceCredential: undefined,
+        mode: undefined,
+        pairing: undefined,
+      });
+      setPhase("unpaired");
+      setError(humanDeviceError(err));
+    },
+    [forgetPairedPeople, persist],
+  );
+
+  /** Signs a person out because Yetu said so (or did not answer), in words, and asks for the kit again. */
+  const signOutWith = useCallback(
+    (words: string, ended?: OperationalSession) => {
+      if (ended && keptSessions.current.get(ended.staffId)?.token === ended.token) keptSessions.current.delete(ended.staffId);
+      switchStaff(words);
+      void refreshKit();
+    },
+    [refreshKit, switchStaff],
+  );
+
+  // A sign-in that ends by itself (Yetu refused a request with 401, or never confirmed it).
+  useEffect(
+    () =>
+      onSignInEnded((end, ended) =>
+        signOutWith(signedOutWords(end.kind === "no-answer" ? SIGNED_OUT_NO_ANSWER : end.problem), ended),
+      ),
+    [signOutWith],
+  );
+
+  /**
+   * Without Yetu: the person signs in with the till's offline lease, as
+   * before Plan C (src-tauri local_store/offline_pin.rs). "opened": the till
+   * opened for offline cash; "refused": the screen says why; "unavailable":
+   * the till has no offline lease store to ask.
+   */
+  const signInOffline = useCallback(
+    async (
+      current: DeviceIdentityRecord,
+      staffId: string,
+      pin: string,
+      stillWanted: () => boolean,
+    ): Promise<"opened" | "refused" | "unavailable"> => {
+      const authority = offlineAuthorityRef.current;
+      if (!authority) return "unavailable";
       try {
-        if (!current.privateKeyPkcs8) {
-          authorityRef.current ??= await loadNativeDeviceAuthority();
+        const local = await authority.authenticateStaff(staffId, pin);
+        const eligibility = await authority.eligibilityStatus(staffId);
+        setOfflineEligibility(eligibility);
+        if (!stillWanted()) return "refused";
+        if (local.state === "AUTHENTICATED" && local.staffId && local.terminalId && local.propertyId && local.outletId && local.expiresAtMs) {
+          const offlineSession: OperationalSession = {
+            token: "",
+            expiresAt: new Date(local.expiresAtMs).toISOString(),
+            tenantId: "offline-local",
+            propertyId: local.propertyId,
+            outletId: local.outletId,
+            terminalId: local.terminalId,
+            staffId: local.staffId,
+            assurance: "RESTRICTED",
+            mode: "offline-cash",
+            terminalName: current.terminalName,
+            propertyName: current.propertyName,
+            outletName: current.outletName,
+            capabilities: ["CORE", "POS"],
+            permissions: local.permissions ?? [],
+          };
+          setOperationalSession(offlineSession);
+          setSession(offlineSession);
+          setServerSessionPending(false);
+          armExpiry(offlineSession);
+          setPhase("ready");
+          return "opened";
         }
+        if (local.state === "LOCKED") {
+          setError("Offline PIN locked. Reconnect to Peak or wait before retrying.");
+        } else if (local.state === "DENIED") {
+          setError("That staff number or offline PIN was not accepted.");
+        } else {
+          setError(offlineEligibilityMessage(eligibility.state));
+        }
+        return "refused";
+      } catch {
+        setOfflineEligibility({ state: "STORAGE_UNHEALTHY" });
+        return "unavailable";
+      }
+    },
+    [armExpiry],
+  );
+
+  /**
+   * Signs the person in with Yetu first, as before Plan C: for a setup code,
+   * a PIN the kit has no copy of, a till without a kit, and a PIN the kit
+   * refused while Yetu can be reached (a stale kit; Yetu counts the wrong
+   * ones). `whenOffline`: what to do when Yetu cannot be reached; the
+   * offline lease ("lease"), or the kit's own words when the kit has already
+   * counted this PIN (one count for one guess: never the lease as well).
+   */
+  const signInWithYetu = useCallback(
+    async (
+      current: DeviceIdentityRecord,
+      staffNumber: string,
+      pin: string,
+      newPin: string | undefined,
+      whenOffline: "lease" | (() => void),
+    ): Promise<UnlockOutcome | undefined> => {
+      try {
         const next = await createStaffSession({
-          baseUrl: peakUrl,
-			deviceCode: current.deviceCode,
-			terminalId: current.terminalId ?? current.deviceCode,
-			deviceCredential: current.deviceCredential ?? current.deviceCode,
-          privateKeyPkcs8: current.privateKeyPkcs8,
-          signChallenge: current.privateKeyPkcs8
-            ? undefined
-            : authorityRef.current?.signChallenge,
+          ...(await deviceProof(current)),
+          challenge: takeLockChallenge(),
           staffNumber,
           pin,
           newPin,
-          previouslyApproved: current.approved === true,
         });
         // Offline the person signs in with their own PIN, never a spent setup code.
-        await enterTill(current, next, newPin ?? pin, Boolean(newPin));
+        await enterTill(next, newPin ?? pin, Boolean(newPin));
         return undefined;
       } catch (err) {
         clearStaffAuthority();
         if (err instanceof StaffPinSetupRequiredError) return { next: "choose-pin" };
         if (err instanceof StaffNewPinRefusedError) return { next: "choose-again", words: err.words };
         if (err instanceof DeviceRevokedError) {
-          await persist({
-            ...current,
-            approved: false,
-            deviceCode: undefined,
-            terminalId: undefined,
-            deviceCredential: undefined,
-            mode: undefined,
-            pairing: undefined,
-          });
-          setPhase("unpaired");
-          setError(humanDeviceError(err));
-          return;
+          await unpairRevoked(current, err);
+          return undefined;
         }
         if (err instanceof DeviceNotApprovedError) {
           setPhase("waiting");
           setError(humanDeviceError(err));
-          return;
+          return undefined;
         }
         if (err instanceof StaffLoginRateLimitedError) {
           // Yetu limits attempts from this address: wait as long as it asked. Not a lost connection,
           // so never the offline sign-in.
           setSignInHeldUntil(Date.now() + err.retryAfterSeconds * 1000);
           setError(humanDeviceError(err));
-          return;
+          return undefined;
         }
         if (
           err instanceof StaffLoginRejectedError ||
@@ -756,56 +1013,167 @@ export function DeviceSessionProvider({
           setError(err instanceof SessionExpiredError
             ? "Session expired — enter your PIN again"
             : humanDeviceError(err));
-          return;
+          return undefined;
         }
-        if (isDeviceNetworkFailure(err) && offlineAuthorityRef.current) {
-          try {
-            const local = await offlineAuthorityRef.current.authenticateStaff(
-              staffNumber.trim(),
-              pin,
-            );
-            const eligibility = await offlineAuthorityRef.current.eligibilityStatus(
-              staffNumber.trim(),
-            );
-            setOfflineEligibility(eligibility);
-            if (local.state === "AUTHENTICATED"&&local.staffId&&local.terminalId&&local.propertyId&&local.outletId&&local.expiresAtMs) {
-              const offlineSession:OperationalSession={
-                token:"",
-                expiresAt:new Date(local.expiresAtMs).toISOString(),
-                tenantId:"offline-local",
-                propertyId:local.propertyId,
-                outletId:local.outletId,
-                terminalId:local.terminalId,
-                staffId:local.staffId,
-                assurance:"RESTRICTED",
-                mode:"offline-cash",
-                terminalName:current.terminalName,
-                propertyName:current.propertyName,
-                outletName:current.outletName,
-                capabilities:["CORE","POS"],
-                permissions:local.permissions??[],
-              };
-              setOperationalSession(offlineSession);
-              setSession(offlineSession);
-              armExpiry(offlineSession);
-              setPhase("ready");
-              return;
-            } else if (local.state === "LOCKED") {
-              setError("Offline PIN locked. Reconnect to Peak or wait before retrying.");
-            } else if (local.state === "DENIED") {
-              setError("That staff number or offline PIN was not accepted.");
-            } else {
-              setError(offlineEligibilityMessage(eligibility.state));
-            }
-            return;
-          } catch {
-            setOfflineEligibility({ state: "STORAGE_UNHEALTHY" });
+        if (isDeviceNetworkFailure(err)) {
+          if (whenOffline !== "lease") {
+            whenOffline();
+            return undefined;
           }
+          if ((await signInOffline(current, staffNumber.trim(), pin, () => true)) !== "unavailable") return undefined;
         }
         setError(humanDeviceError(err));
+        return undefined;
       }
     },
-    [clearStaffAuthority, enterTill, peakUrl, persist],
+    [clearStaffAuthority, deviceProof, enterTill, signInOffline, takeLockChallenge, unpairRevoked],
+  );
+
+  /**
+   * Behind a till opened on the kit: Yetu's session for the person, in one
+   * round trip (the lock screen's challenge). Yetu's answer goes only to the
+   * sign-in it was asked for (confirmPendingSignIn). A refusal signs the
+   * person out at once in Yetu's words, and the requests they made meanwhile
+   * are dropped, never sent.
+   */
+  const confirmBehind = useCallback(
+    async (current: DeviceIdentityRecord, pending: PendingSignIn, provisional: OperationalSession, pin: string) => {
+      const stillPending = () => isPendingSignIn(provisional);
+      try {
+        const server = await createStaffSession({
+          ...(await deviceProof(current)),
+          challenge: takeLockChallenge(),
+          staffNumber: provisional.staffId,
+          pin,
+        });
+        if (server.propertyId !== provisional.propertyId || server.outletId !== provisional.outletId) {
+          // The till sells somewhere else now: Yetu's place from now on, and a fresh start for the person.
+          await rememberPlace(server);
+          if (stillPending()) signOutWith(signedOutWords("this till now sells somewhere else. Enter your PIN again."));
+          return;
+        }
+        if (!confirmPendingSignIn(pending, server)) {
+          // They switched away meanwhile: their own session is kept for when they switch back, never given to anyone else.
+          if (server.staffId === provisional.staffId) keptSessions.current.set(server.staffId, server);
+          else if (stillPending()) signOutWith(signedOutWords({}));
+          return;
+        }
+        keptSessions.current.set(provisional.staffId, provisional);
+        setSession(provisional);
+        setServerSessionPending(false);
+        armExpiry(provisional);
+        void applyOpsToken(provisional.token).catch(() => undefined);
+        void rememberPlace(provisional).catch(() => undefined);
+        void readyForOffline(provisional, pin);
+      } catch (err) {
+        // Someone else has the till now (or the person left): nothing of theirs to sign out.
+        if (!stillPending()) return;
+        if (err instanceof DeviceRevokedError) {
+          clearStaffAuthority();
+          await unpairRevoked(current, err);
+          return;
+        }
+        if (isDeviceNetworkFailure(err)) {
+          // The kit cannot sell offline: offline cash still needs the till's offline lease.
+          const offline = await signInOffline(current, provisional.staffId, pin, stillPending);
+          if (offline === "opened" || !stillPending()) return;
+          clearStaffAuthority();
+          setPhase("locked");
+          if (offline === "unavailable") setError(humanDeviceError(err));
+          return;
+        }
+        if (err instanceof StaffLoginRateLimitedError) {
+          setSignInHeldUntil(Date.now() + err.retryAfterSeconds * 1000);
+          signOutWith(signedOutWords(SIGNED_OUT_TOO_MANY));
+          return;
+        }
+        signOutWith(signedOutWords(err instanceof StaffLoginRejectedError ? (err.problem ?? { code: "POS_PIN_UNAUTHORIZED" }) : {}));
+      }
+    },
+    [applyOpsToken, armExpiry, clearStaffAuthority, deviceProof, readyForOffline, rememberPlace, signInOffline, signOutWith, takeLockChallenge, unpairRevoked],
+  );
+
+  /**
+   * The PIN checked on the till said yes (Plan C): the till opens at once, on
+   * the kit's permissions and names and the menu it holds. Switching back to
+   * someone whose own Yetu session is still good uses it, with no network at
+   * all; anyone else's session is made behind the open till (confirmBehind).
+   */
+  const openOnTheTill = useCallback(
+    (current: DeviceIdentityRecord, ok: Extract<SignInResult, { kind: "ok" }>, pin: string) => {
+      const staffId = ok.staff.staffId;
+      const kept = keptSessions.current.get(staffId);
+      if (kept && Date.parse(kept.expiresAt) - Date.now() >= KEPT_SESSION_MIN_LEFT_MS) {
+        setOperationalSession(kept);
+        setSession(kept);
+        setServerSessionPending(false);
+        armExpiry(kept);
+        revalidateCatalog(queryClient);
+        setPhase("ready");
+        void applyOpsToken(kept.token).catch(() => undefined);
+        void readyForOffline(kept, pin);
+        return;
+      }
+      keptSessions.current.delete(staffId);
+      const provisional: OperationalSession = {
+        token: "",
+        // Until Yetu's session comes; the sign-in ends if it has not come by then.
+        expiresAt: new Date(Date.now() + SERVER_SESSION_WAIT_MS).toISOString(),
+        tenantId: current.tenantId ?? "",
+        propertyId: current.propertyId!,
+        outletId: current.outletId!,
+        terminalId: current.terminalId ?? current.deviceCode ?? "",
+        staffId,
+        assurance: "RESTRICTED",
+        mode: ok.terminal.mode || current.mode,
+        prepStations: stringList(ok.terminal.prepStations) ?? current.prepStations,
+        terminalName: ok.terminal.terminalName || current.terminalName,
+        propertyName: ok.terminal.propertyName || current.propertyName,
+        outletName: ok.terminal.outletName || current.outletName,
+        capabilities: stringList(ok.terminal.capabilities) ?? [],
+        permissions: [...ok.staff.permissions],
+      };
+      const pending = beginPendingSignIn(provisional);
+      setSession(provisional);
+      setServerSessionPending(true);
+      revalidateCatalog(queryClient);
+      setPhase("ready");
+      void confirmBehind(current, pending, provisional, pin);
+    },
+    [applyOpsToken, armExpiry, confirmBehind, queryClient, readyForOffline],
+  );
+
+  const unlock = useCallback(
+    async (staffNumber: string, pin: string, newPin?: string): Promise<UnlockOutcome | undefined> => {
+      const current = identityRef.current;
+		if (!current || !(current.terminalId || current.deviceCode) || !(current.deviceCredential || current.deviceCode)) return undefined;
+      clearStaffAuthority();
+      setError(null);
+      const kit = signInKitRef.current;
+      // The kit names the people, not the place: a till that has never had a Yetu session here asks Yetu first.
+      if (!newPin && kit && current.propertyId && current.outletId) {
+        let check: SignInResult;
+        try {
+          check = await kit.verify(staffNumber.trim(), pin);
+        } catch {
+          check = { kind: "unknown" };
+        }
+        if (check.kind === "ok") {
+          openOnTheTill(current, check, pin);
+          return undefined;
+        }
+        if (check.kind === "wrong" || check.kind === "locked") {
+          // Online Yetu decides, and counts it (a stale kit, a new PIN from another till).
+          // Offline the kit's own count stands, and is the only one.
+          const refused = check;
+          return signInWithYetu(current, staffNumber, pin, undefined, () =>
+            setError(refused.kind === "wrong" ? kitPinRejectedWords(refused.attemptsLeft) : kitPinLockedWords(refused.untilMs, Date.now())),
+          );
+        }
+      }
+      return signInWithYetu(current, staffNumber, pin, newPin, "lease");
+    },
+    [clearStaffAuthority, openOnTheTill, signInWithYetu],
   );
 
   const resetPin = useCallback(
@@ -829,7 +1197,7 @@ export function DeviceSessionProvider({
           staffNumber,
           newPin,
         });
-        await enterTill(current, next, newPin, true);
+        await enterTill(next, newPin, true);
         setNotice(PIN_RESET_DONE);
         return undefined;
       } catch (err) {
@@ -851,10 +1219,12 @@ export function DeviceSessionProvider({
 
   const readyForOfflineWith = useCallback(
     async (pin: string) => {
+      // A new PIN (Change my PIN): Yetu made its till copy, so the kit gets it.
+      void refreshKit();
       const current = getOperationalSession();
       if (current?.token) await readyForOffline(current, pin);
     },
-    [readyForOffline],
+    [readyForOffline, refreshKit],
   );
   const showNotice = useCallback((words: string) => setNotice(words), []);
   const clearNotice = useCallback(() => setNotice(null), []);
@@ -865,6 +1235,7 @@ export function DeviceSessionProvider({
       shell: shellStateOf(phase),
       identity,
       session,
+      serverSessionPending,
       error,
       saveApiUrl,
       startPairing,
@@ -888,6 +1259,7 @@ export function DeviceSessionProvider({
       phase,
       identity,
       session,
+      serverSessionPending,
       error,
       saveApiUrl,
       startPairing,
@@ -919,6 +1291,11 @@ export const PIN_RESET_DONE = "Your new PIN is set. The owner and General Manage
 
 /** A new PIN at the lock screen without internet. */
 export const PIN_RESET_NEEDS_INTERNET = "Setting a new PIN needs the internet. Connect the till, then try again.";
+
+/** A list of strings from the kit's terminal (Yetu's JSON), or nothing when it sent none. */
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : undefined;
+}
 
 function offlineEligibilityMessage(state: OfflineEligibilityStatus["state"]): string {
   if (state === "CATALOG_REQUIRED") {

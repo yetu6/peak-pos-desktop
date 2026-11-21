@@ -28,8 +28,10 @@ const DEVELOPMENT_YETU: &str = "http://localhost:8080";
 const METHODS: [&str; 5] = ["GET", "POST", "PUT", "PATCH", "DELETE"];
 /// The headers the till sends Yetu, and no others. A new one goes here too
 /// (src/lib/yetuFetch.test.ts reads this list against the till's code).
-const ALLOWED_HEADERS: [&str; 7] = [
-    "accept", "authorization", "content-type", "idempotency-key", "x-peak-pairing-token",
+/// `if-none-match`: the menu is asked for with the tag of the copy the till has
+/// (Plan C), and a 304 keeps it.
+const ALLOWED_HEADERS: [&str; 8] = [
+    "accept", "authorization", "content-type", "idempotency-key", "if-none-match", "x-peak-pairing-token",
     "x-peak-tenant-id", "x-peak-tenant-user-id",
 ];
 
@@ -368,7 +370,7 @@ mod tests {
         }
         for header in [
             "Authorization", "Content-Type", "Idempotency-Key", "X-Peak-Pairing-Token", "Accept",
-            "X-Peak-Tenant-Id", "x-peak-tenant-user-id",
+            "X-Peak-Tenant-Id", "x-peak-tenant-user-id", "If-None-Match",
         ] {
             let request = YetuRequest { headers: vec![(header.into(), "v".into())], ..get(url.clone()) };
             assert!(check(&request, &yetu).is_ok(), "{header} was refused");

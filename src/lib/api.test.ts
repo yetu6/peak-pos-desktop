@@ -3,6 +3,17 @@ import { createApiClient } from "./api";
 import { requestTimesWords, resetRequestTimes } from "./requestTimes";
 import { problemOf } from "./problemWords";
 import { tenderProblem } from "../register/registerWords";
+import {
+  beginPendingSignIn,
+  clearOperationalSession,
+  confirmPendingSignIn,
+  getOperationalSession,
+  HeldRequestDroppedError,
+  onSignInEnded,
+  SERVER_SESSION_WAIT_MS,
+  setOperationalSession,
+  type OperationalSession,
+} from "./operationalSession";
 
 vi.mock("./peakConfig", () => ({ getApiBaseUrl: () => "http://127.0.0.1:18080" }));
 
@@ -98,5 +109,121 @@ describe("a refusal's code reaches the words", () => {
     const thrown = new Error(JSON.stringify(result.error));
     expect(problemOf(thrown)).toMatchObject({ code: "FORBIDDEN" });
     expect(tenderProblem(thrown)?.words).toBe("Only a cashier or manager can take payment. Ask one to help.");
+  });
+});
+
+/**
+ * Plan C: the till opens on its own PIN check while Yetu makes the session.
+ * Every request waits for that session, keyed to that sign-in, and is dropped
+ * when the sign-in ends instead (Review Focus 1 and 5).
+ */
+describe("the session gate", () => {
+  const PENDING: OperationalSession = {
+    token: "", expiresAt: "", tenantId: "", propertyId: "p1", outletId: "o1", terminalId: "t1", staffId: "amina", assurance: "RESTRICTED",
+  };
+  const fromYetu = (staffId: string): OperationalSession => ({
+    ...PENDING, token: `ops_${staffId}_${"x".repeat(40)}`, expiresAt: "2099-01-01T00:00:00Z", tenantId: "tn", staffId,
+  });
+  /** Answers as Yetu does: 401 to a request without a live token, else who asked. */
+  function yetu(live: Set<string>) {
+    return vi.fn(async (_url: string, init?: RequestInit) => {
+      const token = new Headers(init?.headers).get("Authorization")?.replace("Bearer ", "") ?? "";
+      if (!live.has(token)) {
+        return new Response(JSON.stringify({ status: 401, code: "POS_SESSION_UNAUTHORIZED", detail: "Sign in again on the registered terminal." }), {
+          status: 401, headers: { "Content-Type": "application/problem+json" },
+        });
+      }
+      return new Response(JSON.stringify({ askedBy: token }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+  }
+
+  afterEach(() => {
+    clearOperationalSession();
+    vi.useRealTimers();
+  });
+
+  it("a request made while the sign-in is pending waits for Yetu's session and goes with its token", async () => {
+    const amina = fromYetu("amina");
+    const send = yetu(new Set([amina.token]));
+    vi.stubGlobal("fetch", send);
+    const pending = beginPendingSignIn({ ...PENDING });
+    const asked = createApiClient().GET<{ askedBy: string }>("/api/v1/pos/orders");
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+    expect(confirmPendingSignIn(pending, amina)).toBe(true);
+    expect((await asked).data?.askedBy).toBe(amina.token);
+  });
+
+  it("an answer for another person is never taken, and the held request is dropped when the sign-in ends", async () => {
+    const send = yetu(new Set());
+    vi.stubGlobal("fetch", send);
+    const pending = beginPendingSignIn({ ...PENDING });
+    const asked = createApiClient().GET("/api/v1/pos/orders");
+    expect(confirmPendingSignIn(pending, fromYetu("baraka"))).toBe(false);
+    expect(getOperationalSession()?.token).toBe("");
+    clearOperationalSession();
+    await expect(asked).rejects.toBeInstanceOf(HeldRequestDroppedError);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it(`with no answer within ${SERVER_SESSION_WAIT_MS / 1000} s the sign-in ends: held requests are dropped and the device session is told`, async () => {
+    vi.useFakeTimers();
+    const send = yetu(new Set());
+    vi.stubGlobal("fetch", send);
+    const ended = vi.fn();
+    const stop = onSignInEnded(ended);
+    try {
+      beginPendingSignIn({ ...PENDING });
+      const asked = createApiClient().GET("/api/v1/pos/orders");
+      const outcome = asked.then(() => "sent", (error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(SERVER_SESSION_WAIT_MS - 1);
+      expect(ended).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBeInstanceOf(HeldRequestDroppedError);
+      expect(ended).toHaveBeenCalledWith({ kind: "no-answer" }, expect.objectContaining({ staffId: "amina" }));
+      expect(getOperationalSession()).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("a 401 ends the sign-in it was sent under, with Yetu's answer; one for an earlier sign-in ends nothing", async () => {
+    const amina = fromYetu("amina");
+    const baraka = fromYetu("baraka");
+    const live = new Set([amina.token, baraka.token]);
+    vi.stubGlobal("fetch", yetu(live));
+    const ended = vi.fn();
+    const stop = onSignInEnded(ended);
+    try {
+      setOperationalSession(amina);
+      live.delete(amina.token);
+      const refused = await createApiClient().GET("/api/v1/pos/orders");
+      expect(refused.response.status).toBe(401);
+      expect(ended).toHaveBeenCalledWith(
+        { kind: "refused", problem: expect.objectContaining({ code: "POS_SESSION_UNAUTHORIZED" }) },
+        amina,
+      );
+      expect(getOperationalSession()).toBeNull();
+
+      // Amina's slow request is answered 401 after Baraka has signed in.
+      ended.mockClear();
+      setOperationalSession({ ...amina });
+      const slow = createApiClient().GET("/api/v1/pos/orders");
+      setOperationalSession(baraka);
+      await slow;
+      expect(ended).not.toHaveBeenCalled();
+      expect(getOperationalSession()).toBe(baraka);
+    } finally {
+      stop();
+    }
+  });
+
+  it("a 304 is an answer, not a refusal", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 304, headers: { ETag: '"menu-1"' } })));
+    const result = await createApiClient().GET("/api/v1/pos/catalog", { headers: { "If-None-Match": '"menu-1"' } });
+    expect(result.response.status).toBe(304);
+    expect(result.error).toBeUndefined();
+    expect(result.data).toBeUndefined();
   });
 });

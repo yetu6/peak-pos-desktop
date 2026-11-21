@@ -28,6 +28,12 @@ export interface RealtimeProviderProps {
   client: RealtimeClient;
   queryClient: QueryClient;
   children: ReactNode;
+  /**
+   * False while the person's Yetu session is still on its way (Plan C: the
+   * till opened on its own PIN check): the connection waits for it, because
+   * it is made with that session's token.
+   */
+  live?: boolean;
 }
 
 /**
@@ -39,6 +45,7 @@ export function RealtimeProvider({
   client,
   queryClient,
   children,
+  live = true,
 }: RealtimeProviderProps) {
   const [state, setState] = useState<ConnectionState>(client.connectionState);
   const listeners = useRef(new Set<(event: RealtimeEnvelope) => void>());
@@ -56,11 +63,11 @@ export function RealtimeProvider({
     client.onStateChange = handleState;
     client.onEvent = handleEvent;
     client.onResync = handleResync;
-    client.connect();
+    if (live) client.connect();
     return () => {
       client.dispose();
     };
-  }, [client, queryClient]);
+  }, [client, queryClient, live]);
 
   const value = useMemo<RealtimeContextValue>(
     () => ({

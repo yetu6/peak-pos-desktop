@@ -1,0 +1,306 @@
+/**
+ * A Yetu for the till's sign-in tests that behaves like fbc-peak where the till
+ * depends on it, and refuses as fbc-peak does:
+ * - a device challenge is single-use and runs out (internal/pos/service.go BeginChallenge, PINLogin);
+ * - POST /pos/sessions checks the PIN, counts wrong ones and pauses a person at 5
+ *   (lockoutDuration), and refuses a removed person, all as 401;
+ * - every /pos route needs a live session token (RequireSession): a removed person's,
+ *   or one ended by a new PIN (00159), answers 401;
+ * - the sign-in kit (Plan C Task 2) lists the till's people with their till copy,
+ *   needs the device credential (401 once the till is revoked), and is 404 on an old
+ *   Yetu or 503 without a signer;
+ * - the menu has an ETag for each role and answers If-None-Match with 304.
+ * The kit's PIN copy here is "fake-copy:<pin>": tests/fakes/fakeSignInKit.ts checks it.
+ */
+
+export const PROPERTY_ID = "prop-1";
+export const OUTLET_ID = "outlet-1";
+export const TENANT_ID = "tenant-1";
+export const TERMINAL_ID = "11111111-1111-1111-1111-111111111111";
+export const DEVICE_CREDENTIAL = "device-secret";
+export const PLACE = { propertyName: "Casa Test", outletName: "Bar", terminalName: "Main till" };
+
+const SESSION_LIFE_MS = 8 * 60 * 60 * 1000;
+const CHALLENGE_LIFE_MS = 2 * 60 * 1000;
+const MAX_ATTEMPTS = 5;
+const BASE_LOCKOUT_MS = 60_000;
+
+export interface FakePerson {
+  staffId: string;
+  displayName: string;
+  pin: string;
+  roleCode: string;
+  permissions: string[];
+  removed?: boolean;
+  failedAttempts?: number;
+  lockedUntilMs?: number;
+  /** Bumped on each new PIN: the kit's copyVersion. */
+  pinVersion?: number;
+  /** No till copy yet (a PIN set before 00162, not yet seen in plain since). */
+  withoutCopy?: boolean;
+}
+
+export interface SeenRequest {
+  method: string;
+  path: string;
+  /** Whose session token the request carried (null: none, or one Yetu doesn't know). */
+  staffId: string | null;
+  token: string | null;
+  ifNoneMatch: string | null;
+  body: unknown;
+}
+
+interface Held {
+  path: string;
+  waiting: Array<() => void>;
+}
+
+function answer(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+}
+
+function problem(status: number, code: string, title: string, detail: string): Response {
+  return new Response(JSON.stringify({ status, code, title, detail }), {
+    status,
+    headers: { "Content-Type": "application/problem+json" },
+  });
+}
+
+function base64Url(text: string): string {
+  return btoa(unescape(encodeURIComponent(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function createFakeYetu(
+  people: FakePerson[],
+  { now = Date.now, sessionLifeMs = SESSION_LIFE_MS }: { now?: () => number; sessionLifeMs?: number } = {},
+) {
+  const staff = new Map(people.map((person) => [person.staffId, { failedAttempts: 0, pinVersion: 1, ...person }]));
+  const challenges = new Map<string, { expiresAtMs: number; used: boolean }>();
+  const tokens = new Map<string, { staffId: string; ended: boolean; expiresAtMs: number }>();
+  const seen: SeenRequest[] = [];
+  const holds: Held[] = [];
+  const streams: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+  let offline = false;
+  let revoked = false;
+  let kitRoute: "kit" | "old-yetu" | "no-signer" | "broken" = "kit";
+  let menuVersion = 1;
+  let issued = 0;
+  let sessionCount = 0;
+  let lastIssuedAtMs = 0;
+
+  function holdFor(path: string): Held | undefined {
+    return holds.find((held) => held.path === path);
+  }
+
+  function whoseToken(headers: Headers): { staffId: string | null; token: string | null; live: boolean } {
+    const raw = headers.get("Authorization");
+    const token = raw?.startsWith("Bearer ") ? raw.slice(7) : null;
+    const record = token ? tokens.get(token) : undefined;
+    const live = Boolean(record && !record.ended && record.expiresAtMs > now() && !revoked);
+    return { staffId: record?.staffId ?? null, token, live };
+  }
+
+  function listed() {
+    return [...staff.values()].filter((person) => !person.removed);
+  }
+
+  function kitPayload(nonce: string) {
+    const issuedAtMs = Math.max(now(), lastIssuedAtMs + 1);
+    lastIssuedAtMs = issuedAtMs;
+    return {
+      terminalId: TERMINAL_ID,
+      identityEpoch: 1,
+      nonce,
+      serverTimeMs: now(),
+      issuedAtMs,
+      expiresAtMs: issuedAtMs + 24 * 60 * 60 * 1000,
+      staff: listed().map((person) => ({
+        staffId: person.staffId,
+        displayName: person.displayName,
+        needsSetup: false,
+        tillCopyPhc: person.withoutCopy ? undefined : `fake-copy:${person.pin}`,
+        copyVersion: person.withoutCopy ? undefined : `v${person.pinVersion}`,
+        lockedUntilMs: person.lockedUntilMs && person.lockedUntilMs > now() ? person.lockedUntilMs : undefined,
+        maxAttempts: MAX_ATTEMPTS,
+        baseLockoutMs: BASE_LOCKOUT_MS,
+        roleCode: person.roleCode,
+        permissions: person.permissions,
+      })),
+      terminal: { mode: "POS", prepStations: [], ...PLACE, capabilities: ["CORE", "POS"] },
+    };
+  }
+
+  function signIn(body: { challengeId?: string; staffId?: string; pin?: string }): Response {
+    const challenge = body.challengeId ? challenges.get(body.challengeId) : undefined;
+    if (!challenge || challenge.used || challenge.expiresAtMs <= now()) {
+      return problem(401, "POS_CHALLENGE_INVALID", "POS authentication failed.", "Start a new device challenge and try again.");
+    }
+    challenge.used = true;
+    const person = body.staffId ? staff.get(body.staffId) : undefined;
+    const refused = () =>
+      problem(401, "POS_PIN_UNAUTHORIZED", "POS authentication failed.", "Start a new device challenge and try again.");
+    if (!person || person.removed || (person.lockedUntilMs && person.lockedUntilMs > now())) return refused();
+    if (person.pin !== body.pin) {
+      person.failedAttempts = (person.failedAttempts ?? 0) + 1;
+      if (person.failedAttempts >= MAX_ATTEMPTS) person.lockedUntilMs = now() + BASE_LOCKOUT_MS;
+      return refused();
+    }
+    person.failedAttempts = 0;
+    sessionCount += 1;
+    const token = `ops_${person.staffId}_${sessionCount}_${"x".repeat(32)}`;
+    const expiresAtMs = now() + sessionLifeMs;
+    tokens.set(token, { staffId: person.staffId, ended: false, expiresAtMs });
+    return answer(
+      {
+        token,
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        tenantId: TENANT_ID,
+        propertyId: PROPERTY_ID,
+        outletId: OUTLET_ID,
+        terminalId: TERMINAL_ID,
+        staffId: person.staffId,
+        assurance: "RESTRICTED",
+        mode: "POS",
+        ...PLACE,
+        capabilities: ["CORE", "POS"],
+        permissions: person.permissions,
+      },
+      201,
+    );
+  }
+
+  function route(method: string, path: string, headers: Headers, body: any): Response {
+    if (path === "/api/v1/pos/device/challenges") {
+      if (revoked || body?.deviceCredential !== DEVICE_CREDENTIAL) return problem(401, "POS_DEVICE_UNAUTHORIZED", "Unauthorized", "Re-pair this terminal.");
+      issued += 1;
+      const challengeId = `challenge-${issued}`;
+      challenges.set(challengeId, { expiresAtMs: now() + CHALLENGE_LIFE_MS, used: false });
+      return answer({
+        challengeId,
+        nonce: base64Url(`nonce-${issued}-${"n".repeat(24)}`),
+        expiresAt: new Date(now() + CHALLENGE_LIFE_MS).toISOString(),
+        staff: listed().map((person) => ({ id: person.staffId, displayName: person.displayName, needsSetup: false })),
+        ...PLACE,
+      });
+    }
+    if (path === "/api/v1/pos/sessions") return signIn(body ?? {});
+    if (path === "/api/v1/pos/device/sign-in-kit") {
+      if (kitRoute === "old-yetu") return new Response("404 page not found", { status: 404 });
+      if (revoked || body?.deviceCredential !== DEVICE_CREDENTIAL) return problem(401, "POS_DEVICE_UNAUTHORIZED", "Unauthorized", "Re-pair this terminal.");
+      if (kitRoute === "no-signer") return problem(503, "OFFLINE_SIGNER_MISSING", "Unavailable", "This server signs no offline authority.");
+      if (kitRoute === "broken") return problem(500, "INTERNAL", "Something went wrong", "Try again.");
+      if (typeof body?.nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(body.nonce)) return problem(400, "BAD_REQUEST", "Bad request", "Invalid nonce.");
+      return answer({ signedKit: base64Url(JSON.stringify(kitPayload(body.nonce))), signature: "fake-signature", keyId: "key-1" });
+    }
+    if (path.endsWith("/heartbeat")) return new Response(null, { status: 204 });
+    if (path === "/api/v1/pos/device/roster/events") {
+      if (revoked) return problem(401, "POS_DEVICE_UNAUTHORIZED", "Unauthorized", "Re-pair this terminal.");
+      return new Response(new ReadableStream<Uint8Array>({ start: (controller) => void streams.push(controller) }), {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    // Everything else needs a live session (RequireSession).
+    const who = whoseToken(headers);
+    if (!who.live) {
+      return problem(401, "POS_SESSION_UNAUTHORIZED", "Restricted POS session is missing or expired.", "Sign in again on the registered terminal.");
+    }
+    const person = staff.get(who.staffId!)!;
+    if (path === "/api/v1/pos/catalog") {
+      const tag = `"menu-${menuVersion}-${person.roleCode}"`;
+      if (headers.get("If-None-Match") === tag) return new Response(null, { status: 304, headers: { ETag: tag } });
+      return answer(
+        {
+          outletId: OUTLET_ID,
+          outletName: `${PLACE.outletName} menu ${menuVersion}`,
+          products: [],
+          ownOrdersOnly: !person.permissions.includes("pos.order.read_all"),
+        },
+        200,
+        { ETag: tag },
+      );
+    }
+    if (path === "/api/v1/pos/offline/bootstrap") {
+      return problem(409, "OFFLINE_SIGN_IN_REQUIRED", "No open shift", "Open a shift first.");
+    }
+    if (method === "GET") return answer({ items: [], askedBy: person.staffId });
+    return answer({ ok: true, askedBy: person.staffId });
+  }
+
+  async function fetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    const url = new URL(String(input));
+    const method = (init.method ?? "GET").toUpperCase();
+    const headers = new Headers(init.headers);
+    const body = typeof init.body === "string" && init.body ? JSON.parse(init.body) : undefined;
+    if (offline) throw new TypeError("Failed to fetch");
+    const held = holdFor(url.pathname);
+    if (held) await new Promise<void>((release) => held.waiting.push(release));
+    if (offline) throw new TypeError("Failed to fetch");
+    const who = whoseToken(headers);
+    seen.push({ method, path: url.pathname, staffId: who.staffId, token: who.token, ifNoneMatch: headers.get("If-None-Match"), body });
+    return route(method, url.pathname, headers, body);
+  }
+
+  return {
+    fetch,
+    seen,
+    /** Requests to `path` Yetu has answered or is answering. */
+    calls: (path: string) => seen.filter((request) => request.path === path),
+    person: (staffId: string) => staff.get(staffId)!,
+    /** Holds every request to `path` until released, in the order they came. */
+    hold(path: string) {
+      const held: Held = { path, waiting: [] };
+      holds.push(held);
+      return {
+        waiting: () => held.waiting.length,
+        /** Lets the nth request still held through (0: the first). */
+        releaseAt(index: number) {
+          const [release] = held.waiting.splice(index, 1);
+          release?.();
+        },
+        releaseAll() {
+          holds.splice(holds.indexOf(held), 1);
+          held.waiting.splice(0).forEach((release) => release());
+        },
+      };
+    },
+    /** Removed in the office: off the lists, their sessions end. */
+    remove(staffId: string) {
+      staff.get(staffId)!.removed = true;
+      for (const record of tokens.values()) if (record.staffId === staffId) record.ended = true;
+    },
+    /** A new PIN on another till: their sessions end (00159), the copy changes. */
+    changePin(staffId: string, pin: string) {
+      const person = staff.get(staffId)!;
+      person.pin = pin;
+      person.pinVersion = (person.pinVersion ?? 1) + 1;
+      for (const record of tokens.values()) if (record.staffId === staffId) record.ended = true;
+    },
+    revokeTill() {
+      revoked = true;
+    },
+    setKitRoute(next: typeof kitRoute) {
+      kitRoute = next;
+    },
+    goOffline(on = true) {
+      offline = on;
+    },
+    changeMenu() {
+      menuVersion += 1;
+    },
+    /** Yetu says the till's staff list changed, on every open roster stream. */
+    rosterChanged() {
+      const event = new TextEncoder().encode("event: roster\ndata: {}\n\n");
+      streams.forEach((controller) => {
+        try {
+          controller.enqueue(event);
+        } catch {
+          // A stream the till has closed.
+        }
+      });
+    },
+    openRosterStreams: () => streams.length,
+  };
+}
+
+export type FakeYetu = ReturnType<typeof createFakeYetu>;

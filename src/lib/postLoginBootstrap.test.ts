@@ -39,7 +39,7 @@ describe("production POS post-login bootstrap", () => {
 
     const result = await bootstrapOperationalSession("https://peak.example", session);
 
-    expect(result).toEqual({ catalog: { outletId: "outlet-1", outletName: "Main Bar", products: [] } });
+    expect(result).toEqual({ catalog: { outletId: "outlet-1", outletName: "Main Bar", products: [] }, catalogEtag: null });
     // The open orders come from the orders list, every page (useActiveOrders);
     // ?active=true, /terminals/{id}/offline-leases and /catalog/snapshots/{v}
     // are never asked (2026-10-27).

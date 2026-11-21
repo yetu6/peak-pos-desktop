@@ -5,7 +5,7 @@ import { CircleAlert, CloudOff, RefreshCw, Wifi } from "lucide-react";
 import { useState } from "react";
 import { Banner, Button, Sheet, StatusChip, TechnicalDetails } from "../components/system";
 import { loadLocalPosCore, type SyncState } from "../lib/localPosCore";
-import { getOperationalSession } from "../lib/operationalSession";
+import { getOperationalSession, sessionForRequest } from "../lib/operationalSession";
 import { getApiBaseUrl } from "../lib/peakConfig";
 import { isTauriRuntime } from "../lib/peakSocket";
 import { useHoldIdleLock } from "../lib/useHoldIdleLock";
@@ -84,8 +84,9 @@ export function useSyncCenter(): SyncCenterState {
   });
   const retry = useMutation({
     mutationFn: async (): Promise<SyncState> => {
-      const session = getOperationalSession();
       setBefore(sync.data ?? null);
+      // Pressed just after the PIN, it waits for Yetu's session like any request (Plan C).
+      const session = (await sessionForRequest())?.session;
       // The same call the till has always used to send its waiting sales (retry_sync).
       return (await loadLocalPosCore()).retrySync(getApiBaseUrl(), session?.token ?? "");
     },

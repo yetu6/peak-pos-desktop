@@ -30,6 +30,8 @@ export interface BootstrapCatalog {
  */
 export interface PostLoginBootstrap {
   catalog: BootstrapCatalog;
+  /** Yetu's ETag for this copy of the menu, asked with If-None-Match next time (Plan C). */
+  catalogEtag?: string | null;
   offlineAuthorization?: AuthorizationStageResult | {
     state: "BACKEND_GAP" | "UNAVAILABLE" | "INVALID";
   };
@@ -56,7 +58,7 @@ export interface OfflineStartOptions {
  */
 export type PostLoginBootstrapOptions = OfflineStartOptions;
 
-async function getJSON(baseUrl: string, path: string, token: string): Promise<unknown> {
+async function getJSON(baseUrl: string, path: string, token: string): Promise<{ body: unknown; etag: string | null }> {
   let response: Response;
   try {
     response = await yetuFetch(`${baseUrl.replace(/\/$/, "")}${path}`, {
@@ -74,7 +76,7 @@ async function getJSON(baseUrl: string, path: string, token: string): Promise<un
     throw new PostLoginBootstrapError(`Peak register bootstrap failed with HTTP ${response.status}`);
   }
   try {
-    return await response.json();
+    return { body: await response.json(), etag: response.headers?.get?.("ETag") ?? null };
   } catch {
     throw new PostLoginBootstrapError("Peak register bootstrap returned invalid JSON");
   }
@@ -85,7 +87,7 @@ export async function bootstrapOperationalSession(
   session: OperationalSession,
   options: PostLoginBootstrapOptions = {},
 ): Promise<PostLoginBootstrap> {
-  const rawCatalog = await getJSON(baseUrl, "/api/v1/pos/catalog", session.token);
+  const { body: rawCatalog, etag } = await getJSON(baseUrl, "/api/v1/pos/catalog", session.token);
   if (!rawCatalog || typeof rawCatalog !== "object") {
     throw new PostLoginBootstrapError("Peak register bootstrap returned an invalid catalog");
   }
@@ -104,6 +106,7 @@ export async function bootstrapOperationalSession(
   cacheOutletOrderSettings(session.propertyId, session.outletId, catalog);
   const result: PostLoginBootstrap = {
     catalog: catalog as BootstrapCatalog,
+    catalogEtag: etag,
   };
 
   if (options.installOfflineBootstrap) {
