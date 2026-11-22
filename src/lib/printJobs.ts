@@ -57,9 +57,10 @@ function headers(session: OperationalSession | null): Record<string, string> {
 }
 
 /** A refusal's body as Yetu wrote it (its problem JSON), for the words when it ends a session. */
-function problemFrom(body: string): unknown {
+function problemFrom(body: string): object | null {
   try {
-    return JSON.parse(body);
+    const parsed: unknown = JSON.parse(body);
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }

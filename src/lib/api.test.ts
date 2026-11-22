@@ -8,7 +8,10 @@ import {
   clearOperationalSession,
   confirmPendingSignIn,
   getOperationalSession,
+  HELD_REQUEST_WORDS,
   HeldRequestDroppedError,
+  moveToOfflineCash,
+  onSessionTokenRefused,
   onSignInEnded,
   SERVER_SESSION_WAIT_MS,
   setOperationalSession,
@@ -154,6 +157,14 @@ describe("the session gate", () => {
     expect((await asked).data?.askedBy).toBe(amina.token);
   });
 
+  it("a second answer for a sign-in Yetu has already confirmed is not taken", () => {
+    const pending = beginPendingSignIn({ ...PENDING });
+    const first = fromYetu("amina");
+    expect(confirmPendingSignIn(pending, first)).toBe(true);
+    expect(confirmPendingSignIn(pending, { ...first, token: `ops_amina_again_${"y".repeat(40)}` })).toBe(false);
+    expect(getOperationalSession()?.token).toBe(first.token);
+  });
+
   it("an answer for another person is never taken, and the held request is dropped when the sign-in ends", async () => {
     const send = yetu(new Set());
     vi.stubGlobal("fetch", send);
@@ -217,6 +228,70 @@ describe("the session gate", () => {
     } finally {
       stop();
     }
+  });
+
+  it("a 401 whose body is not Yetu's problem JSON passes no words on", async () => {
+    const amina = fromYetu("amina");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>502 Bad Gateway from the edge</html>", { status: 401, headers: { "Content-Type": "text/html" } })));
+    const ended = vi.fn();
+    const stop = onSignInEnded(ended);
+    try {
+      setOperationalSession(amina);
+      await createApiClient().GET("/api/v1/pos/orders");
+      expect(ended).toHaveBeenCalledWith({ kind: "refused", problem: null }, amina);
+    } finally {
+      stop();
+    }
+  });
+
+  it("a print request's 401 whose body is not Yetu's problem JSON passes no words on either", async () => {
+    const amina = fromYetu("amina");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response('"not a problem"', { status: 401, headers: { "Content-Type": "text/plain" } })));
+    const ended = vi.fn();
+    const stop = onSignInEnded(ended);
+    try {
+      setOperationalSession(amina);
+      const { listPrintJobs } = await import("./printJobs");
+      await listPrintJobs().catch(() => undefined);
+      expect(ended).toHaveBeenCalledWith({ kind: "refused", problem: null }, amina);
+    } finally {
+      stop();
+    }
+  });
+
+  it("every 401 says whose session died, the till's now or an earlier one", async () => {
+    const amina = fromYetu("amina");
+    const baraka = fromYetu("baraka");
+    vi.stubGlobal("fetch", yetu(new Set([baraka.token])));
+    const dead = vi.fn();
+    const stop = onSessionTokenRefused(dead);
+    try {
+      setOperationalSession(amina);
+      const slow = createApiClient().GET("/api/v1/pos/orders");
+      setOperationalSession(baraka);
+      await slow;
+      expect(dead).toHaveBeenCalledWith(amina);
+      expect(getOperationalSession()).toBe(baraka);
+    } finally {
+      stop();
+    }
+  });
+
+  it("requests held for a sign-in that moves to offline cash are dropped, saying so", async () => {
+    const send = yetu(new Set());
+    vi.stubGlobal("fetch", send);
+    beginPendingSignIn({ ...PENDING });
+    const asked = createApiClient().GET("/api/v1/pos/orders").then(() => "sent", (error: unknown) => error);
+    moveToOfflineCash({ ...PENDING, mode: "offline-cash", tenantId: "offline-local" });
+    const dropped = await asked;
+    expect(dropped).toBeInstanceOf(HeldRequestDroppedError);
+    expect((dropped as Error).message).toBe(HELD_REQUEST_WORDS.offline);
+    expect(send).not.toHaveBeenCalled();
+    // Another person's sign-in ending is not "taking cash offline" for them.
+    beginPendingSignIn({ ...PENDING, staffId: "baraka" });
+    const theirs = createApiClient().GET("/api/v1/pos/orders").then(() => "sent", (error: unknown) => error);
+    moveToOfflineCash({ ...PENDING, mode: "offline-cash" });
+    expect(((await theirs) as Error).message).toBe(HELD_REQUEST_WORDS.signedOut);
   });
 
   it("a 304 is an answer, not a refusal", async () => {

@@ -74,7 +74,10 @@ import {
   confirmPendingSignIn,
   getOperationalSession,
   isPendingSignIn,
+  moveToOfflineCash,
+  onSessionTokenRefused,
   onSignInEnded,
+  sessionEndedByYetu,
   SERVER_SESSION_WAIT_MS,
   SessionExpiredError,
   setOperationalSession,
@@ -83,6 +86,7 @@ import {
 } from "../lib/operationalSession";
 import { bootstrapOperationalSession, prepareOfflineStart } from "../lib/postLoginBootstrap";
 import { forgetPersonData, hasKeptCatalog, keepSignInCatalog, revalidateCatalog } from "../hooks/usePosData";
+import { createPosApi } from "../lib/posApi";
 import type { POSCatalog } from "../lib/posContracts";
 import {
   loadNativeOfflineAuthority,
@@ -546,6 +550,7 @@ export function DeviceSessionProvider({
         ...current,
         deviceCode: undefined,
         terminalId: undefined,
+        ...NO_PLACE,
         deviceCredential,
         approved: false,
         pairing: {
@@ -617,6 +622,7 @@ export function DeviceSessionProvider({
         deviceCredential: undefined,
         terminalId: undefined,
         deviceCode: undefined,
+        ...NO_PLACE,
       });
       setPhase("unpaired");
       setError(status.status === "REJECTED"
@@ -723,15 +729,17 @@ export function DeviceSessionProvider({
   const prepareOffline = useCallback(async () => {
     const current = getOperationalSession();
     const core = localPosCoreRef.current;
-    if (!current || !core) return;
+    // Only with Yetu's session: not while it is still on its way, nor for offline cash.
+    if (!current?.token || !core) return;
     try {
       await prepareOfflineStart(peakUrl, current, {
         installTrustKeyset: () => core.retrySync(peakUrl, current.token),
         installOfflineBootstrap: (terminalId, propertyId, outletId, bootstrap) => core.installBootstrap(terminalId, propertyId, outletId, bootstrap),
       });
       if (offlineAuthorityRef.current) setOfflineEligibility(await offlineAuthorityRef.current.eligibilityStatus(current.staffId));
-    } catch {
-      // Best effort, like at sign-in: the till works online without it.
+    } catch (err) {
+      // Yetu ended the session (401): signed out like any request's 401. Otherwise best effort.
+      if (err instanceof SessionExpiredError) sessionEndedByYetu(current);
     }
   }, [peakUrl]);
 
@@ -762,8 +770,10 @@ export function DeviceSessionProvider({
         return;
       }
       setOfflineEligibility(await authority.eligibilityStatus(next.staffId));
-    } catch {
-      // The online session is already valid; offline readiness stays as it was.
+    } catch (err) {
+      // Yetu ended the session (401): signed out like any request's 401.
+      // Otherwise the online session stands; offline readiness stays as it was.
+      if (err instanceof SessionExpiredError) sessionEndedByYetu(next);
     }
   }, [peakUrl]);
 
@@ -779,7 +789,8 @@ export function DeviceSessionProvider({
   const rememberPlace = useCallback(
     async (next: OperationalSession) => {
       const latest = identityRef.current;
-      if (!latest) return;
+      // Only a session for this till itself (paired again meanwhile, or Yetu naming another till: nothing kept).
+      if (!latest || next.terminalId !== (latest.terminalId ?? latest.deviceCode)) return;
       await persist({
         ...latest,
         approved: true,
@@ -872,6 +883,7 @@ export function DeviceSessionProvider({
         deviceCredential: undefined,
         mode: undefined,
         pairing: undefined,
+        ...NO_PLACE,
       });
       setPhase("unpaired");
       setError(humanDeviceError(err));
@@ -879,10 +891,13 @@ export function DeviceSessionProvider({
     [forgetPairedPeople, persist],
   );
 
-  /** Signs a person out because Yetu said so (or did not answer), in words, and asks for the kit again. */
+  /**
+   * Signs a person out because Yetu said so (or did not answer), in words,
+   * and asks for the kit again. A kept session Yetu refused is dropped by
+   * onSessionTokenRefused, for every 401.
+   */
   const signOutWith = useCallback(
-    (words: string, ended?: OperationalSession) => {
-      if (ended && keptSessions.current.get(ended.staffId)?.token === ended.token) keptSessions.current.delete(ended.staffId);
+    (words: string) => {
       switchStaff(words);
       void refreshKit();
     },
@@ -890,12 +905,22 @@ export function DeviceSessionProvider({
   );
 
   // A sign-in that ends by itself (Yetu refused a request with 401, or never confirmed it).
+  // Yetu's words come only from its problem answer; the till's own reason otherwise.
   useEffect(
     () =>
-      onSignInEnded((end, ended) =>
-        signOutWith(signedOutWords(end.kind === "no-answer" ? SIGNED_OUT_NO_ANSWER : end.problem), ended),
+      onSignInEnded((end) =>
+        signOutWith(signedOutWords(end.kind === "no-answer" ? SIGNED_OUT_NO_ANSWER : end.problem)),
       ),
     [signOutWith],
+  );
+
+  // Any session Yetu answered 401 for, the till's now or an earlier person's: never reused on switching back.
+  useEffect(
+    () =>
+      onSessionTokenRefused((dead) => {
+        if (keptSessions.current.get(dead.staffId)?.token === dead.token) keptSessions.current.delete(dead.staffId);
+      }),
+    [],
   );
 
   /**
@@ -935,7 +960,8 @@ export function DeviceSessionProvider({
             capabilities: ["CORE", "POS"],
             permissions: local.permissions ?? [],
           };
-          setOperationalSession(offlineSession);
+          // Requests held for this person's pending sign-in are dropped, saying the till now takes cash offline.
+          moveToOfflineCash(offlineSession);
           setSession(offlineSession);
           setServerSessionPending(false);
           armExpiry(offlineSession);
@@ -1047,7 +1073,9 @@ export function DeviceSessionProvider({
           pin,
         });
         if (server.propertyId !== provisional.propertyId || server.outletId !== provisional.outletId) {
-          // The till sells somewhere else now: Yetu's place from now on, and a fresh start for the person.
+          // The till sells somewhere else now: Yetu's place from now on, a fresh start for the person,
+          // and no session kept from the old place.
+          keptSessions.current.clear();
           await rememberPlace(server);
           if (stillPending()) signOutWith(signedOutWords("this till now sells somewhere else. Enter your PIN again."));
           return;
@@ -1094,16 +1122,53 @@ export function DeviceSessionProvider({
   );
 
   /**
+   * Switched back on a kept session, with no network wait: one read behind
+   * the open till tells whether Yetu can be reached. A 401 there signs the
+   * person out like any other (the session is dropped). Without Yetu the
+   * kept session can't sell, so the person carries on with the till's
+   * offline lease, as they would have before Plan C; the kit said yes to
+   * the PIN, so this is that PIN's one offline check, not a second count.
+   */
+  const checkKeptOnline = useCallback(
+    async (current: DeviceIdentityRecord, kept: OperationalSession, pin: string) => {
+      const stillKept = () => getOperationalSession() === kept;
+      let unreachable: unknown = null;
+      try {
+        const answer = await createPosApi().getCurrentShift();
+        if (answer.response.status >= 500) unreachable = new Error(`HTTP ${answer.response.status}`);
+      } catch (err) {
+        if (isDeviceNetworkFailure(err)) unreachable = err;
+      }
+      if (!unreachable || !stillKept()) return;
+      const offline = await signInOffline(current, kept.staffId, pin, stillKept);
+      if (offline === "opened" || !stillKept()) return;
+      clearStaffAuthority();
+      setPhase("locked");
+      if (offline === "unavailable") setError(humanDeviceError(unreachable));
+    },
+    [clearStaffAuthority, signInOffline],
+  );
+
+  /**
    * The PIN checked on the till said yes (Plan C): the till opens at once, on
-   * the kit's permissions and names and the menu it holds. Switching back to
-   * someone whose own Yetu session is still good uses it, with no network at
-   * all; anyone else's session is made behind the open till (confirmBehind).
+   * the kit's permissions and names, the place the kit names (else the one
+   * the till remembers), and the menu it holds. Switching back to someone
+   * whose own Yetu session is still good, for this till and this place, uses
+   * it with no network wait; anyone else's session is made behind the open
+   * till (confirmBehind).
    */
   const openOnTheTill = useCallback(
-    (current: DeviceIdentityRecord, ok: Extract<SignInResult, { kind: "ok" }>, pin: string) => {
+    (current: DeviceIdentityRecord, ok: Extract<SignInResult, { kind: "ok" }>, pin: string, place: TillPlaceIds) => {
       const staffId = ok.staff.staffId;
+      const terminalId = current.terminalId ?? current.deviceCode ?? "";
       const kept = keptSessions.current.get(staffId);
-      if (kept && Date.parse(kept.expiresAt) - Date.now() >= KEPT_SESSION_MIN_LEFT_MS) {
+      if (
+        kept &&
+        Date.parse(kept.expiresAt) - Date.now() >= KEPT_SESSION_MIN_LEFT_MS &&
+        kept.terminalId === terminalId &&
+        kept.propertyId === place.propertyId &&
+        kept.outletId === place.outletId
+      ) {
         setOperationalSession(kept);
         setSession(kept);
         setServerSessionPending(false);
@@ -1112,6 +1177,7 @@ export function DeviceSessionProvider({
         setPhase("ready");
         void applyOpsToken(kept.token).catch(() => undefined);
         void readyForOffline(kept, pin);
+        void checkKeptOnline(current, kept, pin);
         return;
       }
       keptSessions.current.delete(staffId);
@@ -1119,10 +1185,10 @@ export function DeviceSessionProvider({
         token: "",
         // Until Yetu's session comes; the sign-in ends if it has not come by then.
         expiresAt: new Date(Date.now() + SERVER_SESSION_WAIT_MS).toISOString(),
-        tenantId: current.tenantId ?? "",
-        propertyId: current.propertyId!,
-        outletId: current.outletId!,
-        terminalId: current.terminalId ?? current.deviceCode ?? "",
+        tenantId: place.tenantId,
+        propertyId: place.propertyId,
+        outletId: place.outletId,
+        terminalId,
         staffId,
         assurance: "RESTRICTED",
         mode: ok.terminal.mode || current.mode,
@@ -1140,7 +1206,7 @@ export function DeviceSessionProvider({
       setPhase("ready");
       void confirmBehind(current, pending, provisional, pin);
     },
-    [applyOpsToken, armExpiry, confirmBehind, queryClient, readyForOffline],
+    [applyOpsToken, armExpiry, checkKeptOnline, confirmBehind, queryClient, readyForOffline],
   );
 
   const unlock = useCallback(
@@ -1150,8 +1216,7 @@ export function DeviceSessionProvider({
       clearStaffAuthority();
       setError(null);
       const kit = signInKitRef.current;
-      // The kit names the people, not the place: a till that has never had a Yetu session here asks Yetu first.
-      if (!newPin && kit && current.propertyId && current.outletId) {
+      if (!newPin && kit) {
         let check: SignInResult;
         try {
           check = await kit.verify(staffNumber.trim(), pin);
@@ -1159,8 +1224,15 @@ export function DeviceSessionProvider({
           check = { kind: "unknown" };
         }
         if (check.kind === "ok") {
-          openOnTheTill(current, check, pin);
-          return undefined;
+          // Where the till sells: the kit says (fbc-peak Task 2), else the till remembers it from a Yetu session.
+          const propertyId = check.terminal.propertyId ?? current.propertyId;
+          const outletId = check.terminal.outletId ?? current.outletId;
+          if (propertyId && outletId) {
+            openOnTheTill(current, check, pin, { propertyId, outletId, tenantId: check.terminal.tenantId ?? current.tenantId ?? "" });
+            return undefined;
+          }
+          // An older Yetu's kit and a till that has never had a session here: Yetu first, once.
+          return signInWithYetu(current, staffNumber, pin, undefined, "lease");
         }
         if (check.kind === "wrong" || check.kind === "locked") {
           // Online Yetu decides, and counts it (a stale kit, a new PIN from another till).
@@ -1291,6 +1363,16 @@ export const PIN_RESET_DONE = "Your new PIN is set. The owner and General Manage
 
 /** A new PIN at the lock screen without internet. */
 export const PIN_RESET_NEEDS_INTERNET = "Setting a new PIN needs the internet. Connect the till, then try again.";
+
+/** Where a till sells, for a session opened on the kit. */
+interface TillPlaceIds {
+  propertyId: string;
+  outletId: string;
+  tenantId: string;
+}
+
+/** A till that is no longer paired forgets where it sold. */
+const NO_PLACE = { propertyId: undefined, outletId: undefined, tenantId: undefined } as const;
 
 /** A list of strings from the kit's terminal (Yetu's JSON), or nothing when it sent none. */
 function stringList(value: unknown): string[] | undefined {

@@ -212,7 +212,8 @@ describe("DeviceSessionProvider", () => {
         return jsonResponse({ challengeId: "11111111-1111-1111-1111-111111111111", nonce: btoa("n".repeat(32)), expiresAt: "2099-01-01T00:00:00Z", staff: [], ...names });
       }
       if (url.endsWith("/pos/sessions")) {
-        return jsonResponse({ token: `ops_live${"x".repeat(40)}`, expiresAt: "2099-01-01T00:00:00Z", assurance: "RESTRICTED", terminalId: "d1", propertyId: "p1", tenantId: "t1", staffId: "u1", outletId: "o1", ...names });
+        // Yetu's session names this till itself (the till keeps names only from its own sessions).
+        return jsonResponse({ token: `ops_live${"x".repeat(40)}`, expiresAt: "2099-01-01T00:00:00Z", assurance: "RESTRICTED", terminalId: "terminal-1", propertyId: "p1", tenantId: "t1", staffId: "u1", outletId: "o1", ...names });
       }
       if (url.endsWith("/pos/catalog")) return jsonResponse({ outletId: "o1", outletName: "Restaurant", products: [] });
       if (url.endsWith("/pos/orders?active=true")) return jsonResponse([]);

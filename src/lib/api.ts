@@ -41,7 +41,8 @@ async function request<T>(method: string, path: string, options: Record<string, 
   // 304: the copy the till sent the tag of is still Yetu's (If-None-Match); the caller keeps it.
   if (response.status === 304) return { response };
   const payload = response.status === 204 ? undefined : json ? await response.json() : await response.text();
-  noteSessionEnded(sentUnder, response.status, payload);
+  // Only Yetu's problem JSON: a 401 body that is text (an edge's page, say) is never shown as words.
+  noteSessionEnded(sentUnder, response.status, payload && typeof payload === "object" ? payload : null);
   if (!response.ok) return { error: withRetryAfter(payload ?? response.statusText, response), response };
   return { data: payload as T, response };
 }
@@ -52,7 +53,7 @@ async function request<T>(method: string, path: string, options: Record<string, 
  * The device session signs them out in Yetu's words. Only the sign-in the
  * request went out under is ended, never someone who has signed in since.
  */
-export function noteSessionEnded(sentUnder: SentUnder | null, status: number, problem: unknown): void {
+export function noteSessionEnded(sentUnder: SentUnder | null, status: number, problem: object | null): void {
   if (status === 401 && sentUnder) sessionRefused(sentUnder, problem);
 }
 

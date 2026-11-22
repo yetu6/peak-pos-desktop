@@ -52,13 +52,25 @@ export const SERVER_SESSION_WAIT_MS = 15_000;
 export type SignInEnd =
   /** Yetu did not confirm the sign-in within SERVER_SESSION_WAIT_MS. */
   | { kind: "no-answer" }
-  /** Yetu refused the session (a 401 on a request sent with it); `problem` is its answer. */
-  | { kind: "refused"; problem: unknown };
+  /**
+   * Yetu refused the session (a 401 on a request sent with it); `problem` is
+   * its problem JSON, or null when the answer was not one (an edge's page is
+   * never words for the screen).
+   */
+  | { kind: "refused"; problem: object | null };
+
+/** Why requests held for a sign-in were dropped, in words for whoever asked. */
+export const HELD_REQUEST_WORDS = {
+  /** Signed out, switched, refused, or no answer from Yetu. */
+  signedOut: "This was not sent: the person who asked for it is no longer signed in.",
+  /** The same person carries on taking cash offline (the till's offline lease). */
+  offline: "This was not sent: Yetu can't be reached, so the till is taking cash offline now. Do it again there.",
+} as const;
 
 /** A request made under a sign-in that ended before it could be sent: it is dropped. */
 export class HeldRequestDroppedError extends Error {
-  constructor() {
-    super("This was not sent: the person who asked for it is no longer signed in.");
+  constructor(readonly why: keyof typeof HELD_REQUEST_WORDS = "signedOut") {
+    super(HELD_REQUEST_WORDS[why]);
     this.name = "HeldRequestDroppedError";
   }
 }
@@ -74,6 +86,8 @@ interface SignIn {
   readonly session: OperationalSession;
   readonly staffId: string;
   state: "pending" | "confirmed" | "ended";
+  /** Why it ended, for the words its dropped requests carry. */
+  endedBecause: keyof typeof HELD_REQUEST_WORDS;
   readonly settled: Promise<void>;
   settle: () => void;
   timer: ReturnType<typeof setTimeout> | null;
@@ -92,6 +106,7 @@ export interface SentUnder {
 let current: SignIn | null = null;
 let nextKey = 1;
 let onEnded: ((end: SignInEnd, session: OperationalSession) => void) | null = null;
+let onTokenRefused: ((session: OperationalSession) => void) | null = null;
 const keys = new WeakMap<OperationalSession, number>();
 
 function signInFor(session: OperationalSession, state: SignIn["state"]): SignIn {
@@ -99,15 +114,16 @@ function signInFor(session: OperationalSession, state: SignIn["state"]): SignIn 
   const settled = new Promise<void>((resolve) => {
     settle = resolve;
   });
-  const signIn: SignIn = { key: nextKey++, session, staffId: session.staffId, state, settled, settle, timer: null };
+  const signIn: SignIn = { key: nextKey++, session, staffId: session.staffId, state, endedBecause: "signedOut", settled, settle, timer: null };
   keys.set(session, signIn.key);
   if (state !== "pending") settle();
   return signIn;
 }
 
-function end(signIn: SignIn | null): void {
+function end(signIn: SignIn | null, because: SignIn["endedBecause"] = "signedOut"): void {
   if (!signIn || signIn.state === "ended") return;
   signIn.state = "ended";
+  signIn.endedBecause = because;
   if (signIn.timer) clearTimeout(signIn.timer);
   signIn.timer = null;
   // Wakes every request held for it: they see it ended and are dropped.
@@ -130,6 +146,16 @@ export function getOperationalSession(): OperationalSession | null {
 export function setOperationalSession(session: OperationalSession | null): void {
   end(current);
   current = session ? signInFor(session, "confirmed") : null;
+}
+
+/**
+ * Yetu can't be reached, and the same person carries on with the till's
+ * offline lease: requests held for their pending sign-in are dropped with
+ * words that say so.
+ */
+export function moveToOfflineCash(session: OperationalSession): void {
+  end(current, current?.staffId === session.staffId ? "offline" : "signedOut");
+  current = signInFor(session, "confirmed");
 }
 
 /** Nobody is signed in. Requests still held for the sign-in that ends are dropped. */
@@ -160,7 +186,9 @@ export function beginPendingSignIn(session: OperationalSession): PendingSignIn {
  */
 export function confirmPendingSignIn(pending: PendingSignIn, server: OperationalSession): boolean {
   const signIn = pending as SignIn;
-  if (current !== signIn || signIn.state !== "pending" || server.staffId !== signIn.staffId) return false;
+  // Still pending means still the till's: every way the till replaces a sign-in
+  // (another person, a switch, a sign-out, offline cash, a refusal) ends it first.
+  if (signIn.state !== "pending" || server.staffId !== signIn.staffId) return false;
   const session = signIn.session;
   Object.assign(session, {
     ...server,
@@ -196,6 +224,17 @@ export function onSignInEnded(listener: (end: SignInEnd, session: OperationalSes
 }
 
 /**
+ * Every session Yetu answers 401 for, whether or not it is still the till's:
+ * the device session forgets it (a kept session for switching back is dead).
+ */
+export function onSessionTokenRefused(listener: (session: OperationalSession) => void): () => void {
+  onTokenRefused = listener;
+  return () => {
+    if (onTokenRefused === listener) onTokenRefused = null;
+  };
+}
+
+/**
  * The session a request is sent with. A request made while the sign-in is
  * pending waits for Yetu's session; one made under a sign-in that ends
  * (refused, no answer, or the person switched) is dropped, never sent.
@@ -205,7 +244,7 @@ export async function sessionForRequest(): Promise<SentUnder | null> {
   const signIn = current;
   if (!signIn) return null;
   if (signIn.state === "pending") await signIn.settled;
-  if (signIn.state !== "confirmed") throw new HeldRequestDroppedError();
+  if (signIn.state !== "confirmed") throw new HeldRequestDroppedError(signIn.endedBecause);
   return signIn;
 }
 
@@ -215,10 +254,21 @@ export async function sessionForRequest(): Promise<SentUnder | null> {
  * is still the till's. A 401 for an earlier person's request never signs out
  * the person now at the till.
  */
-export function sessionRefused(sentUnder: SentUnder, problem: unknown): void {
+export function sessionRefused(sentUnder: SentUnder, problem: object | null): void {
   const signIn = sentUnder as SignIn;
   if (!signIn.session.token) return;
+  onTokenRefused?.(signIn.session);
   endByItself(signIn, { kind: "refused", problem });
+}
+
+/**
+ * The same, for a call made outside the request client with `session`'s
+ * token (the offline start-up): Yetu said 401, so that session is over.
+ */
+export function sessionEndedByYetu(session: OperationalSession): void {
+  if (!session.token) return;
+  if (current?.session === session) sessionRefused(current, null);
+  else onTokenRefused?.(session);
 }
 
 export class SessionExpiredError extends Error {

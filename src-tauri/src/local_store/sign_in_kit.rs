@@ -97,6 +97,16 @@ pub struct KitTerminal {
     pub terminal_name: String,
     #[serde(default)]
     pub capabilities: Value,
+    /// Where the till sells (Plan C): with them a till that has never had a
+    /// Yetu session opens for the first person on its own check too. A kit
+    /// from before Yetu sent them still installs; the till then uses the
+    /// place it remembers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outlet_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1396,6 +1406,38 @@ mod tests {
             .install_sign_in_kit_trusted(&signed_kit, &signature, "server-key-1", NOW + 62_050, 82_001, "boot-a")
             .unwrap();
         assert_eq!(server_time_row(&store), NOW);
+    }
+
+    #[test]
+    fn a_kit_that_names_the_place_gives_it_with_ok_and_one_that_does_not_still_works() {
+        let mut store = paired_store();
+        let mut value: Value = serde_json::from_slice(&payload(&kit(t(1_000), one_person()))).unwrap();
+        value["terminal"]["tenantId"] = json!("tenant-1");
+        value["terminal"]["propertyId"] = json!("property-1");
+        value["terminal"]["outletId"] = json!("outlet-1");
+        let (signed_kit, signature) = sign(&key(), &serde_json::to_vec(&value).unwrap());
+        store.install_sign_in_kit(&signed_kit, &signature, "server-key-1", NOW).unwrap();
+        match verify(&mut store, "staff-1", "2468", NOW) {
+            SignInCheck::Ok { terminal, .. } => {
+                assert_eq!(terminal.tenant_id.as_deref(), Some("tenant-1"));
+                assert_eq!(terminal.property_id.as_deref(), Some("property-1"));
+                assert_eq!(terminal.outlet_id.as_deref(), Some("outlet-1"));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        let answer = serde_json::to_value(verify(&mut store, "staff-1", "2468", NOW)).unwrap();
+        assert_eq!(answer["terminal"]["tenantId"], json!("tenant-1"));
+        assert_eq!(answer["terminal"]["propertyId"], json!("property-1"));
+        assert_eq!(answer["terminal"]["outletId"], json!("outlet-1"));
+
+        // A kit from before Yetu named the place: no place in the answer, nothing refused.
+        install(&mut store, t(2_000), one_person()).unwrap();
+        match verify(&mut store, "staff-1", "2468", NOW) {
+            SignInCheck::Ok { terminal, .. } => {
+                assert_eq!((terminal.tenant_id, terminal.property_id, terminal.outlet_id), (None, None, None));
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
     }
 
     #[test]

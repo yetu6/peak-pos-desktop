@@ -187,8 +187,12 @@ export const SIGNED_OUT_NO_ANSWER = "Yetu didn't answer in time, so nothing was 
 /** Too many sign-ins from this till's address (429): Yetu made no session. */
 export const SIGNED_OUT_TOO_MANY = "too many sign-ins from this till just now. Wait a minute, then enter your PIN again.";
 
-/** "Yetu signed you out: …", from Yetu's refusal (its problem answer), or from the till's own reason. */
-export function signedOutWords(refusal: unknown): string {
+/**
+ * "Yetu signed you out: …", from Yetu's refusal (its problem JSON, or null),
+ * or from the till's own reason (a string: the till's words only, never an
+ * answer's body).
+ */
+export function signedOutWords(refusal: string | object | null): string {
   if (typeof refusal === "string") return `${SIGNED_OUT_PREFIX}${refusal}`;
   const problem = refusal && typeof refusal === "object" ? (refusal as { code?: unknown; detail?: unknown; title?: unknown }) : {};
   const code = typeof problem.code === "string" ? problem.code : "";

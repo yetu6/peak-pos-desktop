@@ -2,11 +2,13 @@
  * A Yetu for the till's sign-in tests that behaves like fbc-peak where the till
  * depends on it, and refuses as fbc-peak does:
  * - a device challenge is single-use and runs out (internal/pos/service.go BeginChallenge, PINLogin);
- * - POST /pos/sessions checks the PIN, counts wrong ones and pauses a person at 5
- *   (lockoutDuration), and refuses a removed person, all as 401;
+ * - POST /pos/sessions refuses a revoked till's challenge before it reads the PIN
+ *   (pos_resolve_device_challenge finds no live terminal), checks the PIN, counts wrong
+ *   ones and pauses a person at 5 (lockoutDuration), and refuses a removed person, all as 401;
  * - every /pos route needs a live session token (RequireSession): a removed person's,
  *   or one ended by a new PIN (00159), answers 401;
- * - the sign-in kit (Plan C Task 2) lists the till's people with their till copy,
+ * - the sign-in kit (Plan C Task 2) lists the till's people with their till copy and
+ *   names the till's place (an older Yetu's kit did not),
  *   needs the device credential (401 once the till is revoked), and is 404 on an old
  *   Yetu or 503 without a signer;
  * - the menu has an ETag for each role and answers If-None-Match with 304; behind
@@ -78,7 +80,8 @@ export function createFakeYetu(
     now = Date.now,
     sessionLifeMs = SESSION_LIFE_MS,
     weakTags = false,
-  }: { now?: () => number; sessionLifeMs?: number; weakTags?: boolean } = {},
+    kitWithoutPlace = false,
+  }: { now?: () => number; sessionLifeMs?: number; weakTags?: boolean; kitWithoutPlace?: boolean } = {},
 ) {
   const staff = new Map(people.map((person) => [person.staffId, { failedAttempts: 0, pinVersion: 1, ...person }]));
   const challenges = new Map<string, { expiresAtMs: number; used: boolean }>();
@@ -93,6 +96,10 @@ export function createFakeYetu(
   let issued = 0;
   let sessionCount = 0;
   let lastIssuedAtMs = 0;
+  let place = { propertyId: PROPERTY_ID, outletId: OUTLET_ID };
+  // Faults a test asks for: Yetu names another terminal in its sessions, or answers a sign-in for someone else.
+  let answerTerminalId = TERMINAL_ID;
+  let answerAs: { asked: string; answered: string } | null = null;
 
   function holdFor(path: string): Held | undefined {
     return holds.find((held) => held.path === path);
@@ -132,16 +139,22 @@ export function createFakeYetu(
         roleCode: person.roleCode,
         permissions: person.permissions,
       })),
-      terminal: { mode: "POS", prepStations: [], ...PLACE, capabilities: ["CORE", "POS"] },
+      terminal: {
+        mode: "POS",
+        prepStations: [],
+        ...PLACE,
+        capabilities: ["CORE", "POS"],
+        ...(kitWithoutPlace ? {} : { tenantId: TENANT_ID, ...place }),
+      },
     };
   }
 
   function signIn(body: { challengeId?: string; staffId?: string; pin?: string }): Response {
     const challenge = body.challengeId ? challenges.get(body.challengeId) : undefined;
-    if (!challenge || challenge.used || challenge.expiresAtMs <= now()) {
+    if (revoked || !challenge || challenge.used || challenge.expiresAtMs <= now()) {
       return problem(401, "POS_CHALLENGE_INVALID", "POS authentication failed.", "Start a new device challenge and try again.");
     }
-    challenge.used = true;
+    challenge!.used = true;
     const person = body.staffId ? staff.get(body.staffId) : undefined;
     const refused = () =>
       problem(401, "POS_PIN_UNAUTHORIZED", "POS authentication failed.", "Start a new device challenge and try again.");
@@ -153,23 +166,23 @@ export function createFakeYetu(
     }
     person.failedAttempts = 0;
     sessionCount += 1;
-    const token = `ops_${person.staffId}_${sessionCount}_${"x".repeat(32)}`;
+    const signedIn = answerAs?.asked === person.staffId ? staff.get(answerAs.answered)! : person;
+    const token = `ops_${signedIn.staffId}_${sessionCount}_${"x".repeat(32)}`;
     const expiresAtMs = now() + sessionLifeMs;
-    tokens.set(token, { staffId: person.staffId, ended: false, expiresAtMs });
+    tokens.set(token, { staffId: signedIn.staffId, ended: false, expiresAtMs });
     return answer(
       {
         token,
         expiresAt: new Date(expiresAtMs).toISOString(),
         tenantId: TENANT_ID,
-        propertyId: PROPERTY_ID,
-        outletId: OUTLET_ID,
-        terminalId: TERMINAL_ID,
-        staffId: person.staffId,
+        ...place,
+        terminalId: answerTerminalId,
+        staffId: signedIn.staffId,
         assurance: "RESTRICTED",
         mode: "POS",
         ...PLACE,
         capabilities: ["CORE", "POS"],
-        permissions: person.permissions,
+        permissions: signedIn.permissions,
       },
       201,
     );
@@ -217,7 +230,7 @@ export function createFakeYetu(
       if (headers.get("If-None-Match") === tag) return new Response(null, { status: 304, headers: { ETag: tag } });
       return answer(
         {
-          outletId: OUTLET_ID,
+          outletId: place.outletId,
           outletName: `${PLACE.outletName} menu ${menuVersion}`,
           products: [],
           ownOrdersOnly: !person.permissions.includes("pos.order.read_all"),
@@ -270,6 +283,10 @@ export function createFakeYetu(
         },
       };
     },
+    /** After a test: every request still held goes on, so nothing is left waiting for the next test. */
+    releaseEverything() {
+      holds.splice(0).forEach((held) => held.waiting.splice(0).forEach((release) => release()));
+    },
     /** Removed in the office: off the lists, their sessions end. */
     remove(staffId: string) {
       staff.get(staffId)!.removed = true;
@@ -284,6 +301,18 @@ export function createFakeYetu(
     },
     revokeTill() {
       revoked = true;
+    },
+    /** The till now sells at another property and outlet: its sessions and its next kit say so. */
+    movePlace(propertyId: string, outletId: string) {
+      place = { propertyId, outletId };
+    },
+    /** A fault: sessions name another terminal than this till. */
+    answerForTerminal(terminalId: string) {
+      answerTerminalId = terminalId;
+    },
+    /** A fault: a right PIN for `asked` gets `answered`'s session. */
+    answerSignInAs(asked: string, answered: string) {
+      answerAs = { asked, answered };
     },
     setKitRoute(next: typeof kitRoute) {
       kitRoute = next;

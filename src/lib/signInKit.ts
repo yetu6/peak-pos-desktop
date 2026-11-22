@@ -18,6 +18,10 @@ export interface SignInTerminal {
   outletName: string;
   terminalName: string;
   capabilities: unknown;
+  /** Where the till sells (fbc-peak Task 2). Absent in a kit from before Yetu sent them. */
+  tenantId?: string;
+  propertyId?: string;
+  outletId?: string;
 }
 
 export interface KitSummary {

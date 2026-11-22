@@ -6,6 +6,7 @@ import { createApiClient } from "../lib/api";
 import { clearOperationalSession, getOperationalSession, HeldRequestDroppedError } from "../lib/operationalSession";
 import type { SecretStore } from "../lib/deviceIdentity";
 import type { OfflineAuthority } from "../lib/offlineAuthorization";
+import type { LocalPosCore } from "../lib/localPosCore";
 import { humanDeviceError, StaffLoginRejectedError } from "../lib/deviceAuth";
 import { useCatalog, useOwnOrdersOnly } from "../hooks/usePosData";
 import { kitPinLockedWords, kitPinRejectedWords, SIGNED_OUT_PREFIX } from "../access/accessWords";
@@ -37,7 +38,7 @@ const PEOPLE: FakePerson[] = [
   { staffId: "grace", displayName: "Grace Mushi", pin: "333333", roleCode: "GENERAL_MANAGER", permissions: MANAGER },
 ];
 
-const seen: { device: DeviceSessionValue | null } = { device: null };
+const seen: { device: DeviceSessionValue | null; yetu: ReturnType<typeof createFakeYetu> | null } = { device: null, yetu: null };
 
 function device(): DeviceSessionValue {
   if (!seen.device) throw new Error("the till has not rendered");
@@ -96,13 +97,19 @@ async function startTill(
     kitRoute?: "kit" | "old-yetu" | "no-signer";
     sessionLifeMs?: number;
     weakTags?: boolean;
+    /** An older Yetu's kit, from before it named the till's place. */
+    kitWithoutPlace?: boolean;
+    /** The till's offline lease store, for the offline start-up after a sign-in. */
+    core?: LocalPosCore;
   } = {},
 ) {
   const yetu = createFakeYetu((options.people ?? PEOPLE).map((person) => ({ ...person })), {
     sessionLifeMs: options.sessionLifeMs,
     weakTags: options.weakTags,
+    kitWithoutPlace: options.kitWithoutPlace,
   });
   if (options.kitRoute) yetu.setKitRoute(options.kitRoute);
+  seen.yetu = yetu;
   vi.stubGlobal("fetch", yetu.fetch);
   const kit = createFakeSignInKit(TERMINAL_ID);
   const offline = offlineParts();
@@ -115,7 +122,8 @@ async function startTill(
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={queryClient}>
-      <DeviceSessionProvider store={store} baseUrl="http://peak.test" applyOpsToken={async () => undefined} offlineAuthority={offline} signInKit={kit.store}>
+      <DeviceSessionProvider store={store} baseUrl="http://peak.test" applyOpsToken={async () => undefined} offlineAuthority={offline}
+        localPosCore={options.core} signInKit={kit.store}>
         <Probe />
       </DeviceSessionProvider>
     </QueryClientProvider>,
@@ -139,6 +147,29 @@ function switchStaff() {
   act(() => device().switchStaff());
 }
 
+/** What the till has kept about itself (its identity record). */
+async function storedIdentity(store: SecretStore): Promise<Record<string, unknown>> {
+  return JSON.parse((await store.load()) ?? "{}") as Record<string, unknown>;
+}
+
+/** The till's offline lease check, saying yes for `staffId` as the native store does with a live lease. */
+function leaseSaysYes(offline: OfflineAuthority, staffId: string) {
+  offline.authenticateStaff = vi.fn(async () => ({
+    state: "AUTHENTICATED" as const,
+    staffId,
+    displayName: staffId,
+    shiftId: "shift-1",
+    leaseId: "lease-1",
+    expiresAtMs: Date.now() + 60 * 60 * 1000,
+    terminalId: TERMINAL_ID,
+    propertyId: PROPERTY_ID,
+    outletId: OUTLET_ID,
+    registerId: "register-1",
+    permissions: WAITER,
+  }));
+  offline.eligibilityStatus = vi.fn(async () => ({ state: "ELIGIBLE" as const }));
+}
+
 /** Lets every promise already settled run on. */
 async function settle() {
   await act(async () => {
@@ -147,6 +178,9 @@ async function settle() {
 }
 
 afterEach(() => {
+  // A test that failed part-way leaves requests held: they go on, so its sign-in finishes and the next test starts clean.
+  seen.yetu?.releaseEverything();
+  seen.yetu = null;
   vi.unstubAllGlobals();
   clearOperationalSession();
   localStorage.clear();
@@ -188,8 +222,22 @@ describe("1. the sixth digit opens the till without waiting for the network", ()
     expect(screen.getByTestId("phase")).toHaveTextContent("ready");
   });
 
-  it("a till that does not know its place yet signs the first person in with Yetu, then opens at once", async () => {
-    const { yetu } = await startTill({ placeKnown: false });
+  it("a till that does not know its place yet opens at once for the first person, on the place the kit names", async () => {
+    const { yetu, kit, store } = await startTill({ placeKnown: false });
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(device().serverSessionPending).toBe(true);
+    expect(getOperationalSession()).toMatchObject({ propertyId: PROPERTY_ID, outletId: OUTLET_ID, tenantId: TENANT_ID, token: "" });
+    sessions.releaseAll();
+    await signedInWithYetu("amina");
+    await waitFor(async () => expect(await storedIdentity(store)).toMatchObject({ propertyId: PROPERTY_ID, outletId: OUTLET_ID }));
+  });
+
+  it("an older Yetu's kit that names no place, on a till that does not know it: Yetu first, once, then at once", async () => {
+    const { yetu, kit } = await startTill({ placeKnown: false, kitWithoutPlace: true });
+    await waitFor(() => expect(kit.people()).toContain("amina"));
     const sessions = yetu.hold("/api/v1/pos/sessions");
     let opened = false;
     const first = act(async () => {
@@ -267,17 +315,99 @@ describe("3. a refused sign-in signs the person out (Review Focus 1 and 5)", () 
     const barakaTap = createApiClient().GET<{ askedBy: string }>("/api/v1/pos/orders");
     await waitFor(() => expect(sessions.waiting()).toBe(2));
 
-    // Amina's session comes back first, after the switch.
+    // Amina's session comes back first, after the switch: it is not put on Baraka's, nor shown as the till's.
     sessions.releaseAt(0);
     await settle();
     expect(getOperationalSession()?.staffId).toBe("baraka");
     expect(getOperationalSession()?.token).toBe("");
+    expect(device().session?.staffId).toBe("baraka");
+    expect(device().serverSessionPending).toBe(true);
     sessions.releaseAll();
 
     expect((await barakaTap).data?.askedBy).toBe("baraka");
     expect(await aminaTap).toBeInstanceOf(HeldRequestDroppedError);
     expect(yetu.calls("/api/v1/pos/orders").map((request) => request.staffId)).toEqual(["baraka"]);
     await signedInWithYetu("baraka");
+  });
+});
+
+describe("3b. answers that come after a switch", () => {
+  it("a refusal for someone who has switched away signs nobody out: the next person stays, then is confirmed", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    yetu.remove("amina");
+    await signIn("amina", "111111");
+    await waitFor(() => expect(sessions.waiting()).toBe(1));
+    switchStaff();
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(sessions.waiting()).toBe(2));
+
+    sessions.releaseAt(0);
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/sessions")).toHaveLength(1));
+    await settle();
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(getOperationalSession()?.staffId).toBe("baraka");
+    expect(device().serverSessionPending).toBe(true);
+    expect(screen.getByTestId("error")).toHaveTextContent("");
+
+    sessions.releaseAll();
+    await signedInWithYetu("baraka");
+  });
+
+  it("an answer for another place that comes after a switch never signs the next person out", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    await waitFor(() => expect(sessions.waiting()).toBe(1));
+    switchStaff();
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(sessions.waiting()).toBe(2));
+
+    yetu.movePlace("prop-2", "outlet-2");
+    sessions.releaseAt(0);
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/sessions")).toHaveLength(1));
+    await settle();
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(getOperationalSession()?.staffId).toBe("baraka");
+    expect(device().serverSessionPending).toBe(true);
+
+    yetu.movePlace(PROPERTY_ID, OUTLET_ID);
+    sessions.releaseAll();
+    await signedInWithYetu("baraka");
+  });
+
+  it("an answer for another place signs the person out, and no session from the old place is used again", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    // Moved in the office; this till's kit still names the old place, and its next kit is slow to come.
+    yetu.movePlace("prop-2", "outlet-2");
+    const kits = yetu.hold("/api/v1/pos/device/sign-in-kit");
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    expect(screen.getByTestId("error")).toHaveTextContent(`${SIGNED_OUT_PREFIX}this till now sells somewhere else.`);
+
+    // Amina's session was for the old place: not used again, though the old kit still agrees with it.
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(true);
+    sessions.releaseAll();
+    kits.releaseAll();
+  });
+
+  it("Yetu answering a sign-in with someone else's session signs the person out at once, and that session is never used", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    yetu.answerSignInAs("amina", "baraka");
+    await signIn("amina", "111111");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    expect(screen.getByTestId("error").textContent).toMatch(new RegExp(`^${SIGNED_OUT_PREFIX}`));
+    expect(getOperationalSession()).toBeNull();
+    expect(yetu.calls("/api/v1/pos/orders")).toHaveLength(0);
   });
 });
 
@@ -357,8 +487,8 @@ describe("5. a 401 anywhere signs the person out (Review Focus 3)", () => {
     await waitFor(() => expect(kit.people()).not.toContain("baraka"));
   });
 
-  it("a revoked till: its people are signed out, and the kit's 401 clears the kit", async () => {
-    const { yetu, kit } = await startTill();
+  it("a revoked till: its people are signed out, the kit's 401 clears the kit, and it forgets where it sold", async () => {
+    const { yetu, kit, store } = await startTill();
     await signIn("amina", "111111");
     await signedInWithYetu("amina");
     yetu.revokeTill();
@@ -367,9 +497,26 @@ describe("5. a 401 anywhere signs the person out (Review Focus 3)", () => {
     });
     await waitFor(() => expect(screen.getByTestId("phase")).not.toHaveTextContent("ready"));
     await waitFor(() => expect(kit.hasKit()).toBe(false));
-    // Nobody is checked on the till any more.
+    // Nobody is checked on the till any more; Yetu refuses its challenge before any PIN, and the till unpairs.
     await signIn("amina", "111111");
     expect(kit.verified.at(-1)).toEqual({ staffId: "amina", result: "unknown" });
+    expect(getOperationalSession()).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("unpaired"));
+    const stored = await storedIdentity(store);
+    expect(stored.approved).toBeFalsy();
+    expect([stored.propertyId, stored.outletId, stored.tenantId]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("a till revoked while its PIN screen holds a challenge: Yetu refuses the challenge before any PIN, and the till unpairs", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/challenges").length).toBeGreaterThan(0));
+    // Revoked in the office; this till has not heard yet, so its kit and its lock screen's challenge are still here.
+    yetu.revokeTill();
+    await signIn("amina", "111111");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("unpaired"));
+    expect(yetu.calls("/api/v1/pos/sessions")).toHaveLength(1);
+    expect(yetu.person("amina").failedAttempts).toBe(0);
     expect(getOperationalSession()).toBeNull();
   });
 
@@ -391,6 +538,46 @@ describe("5. a 401 anywhere signs the person out (Review Focus 3)", () => {
     await settle();
     expect(screen.getByTestId("phase")).toHaveTextContent("ready");
     expect(getOperationalSession()?.staffId).toBe("baraka");
+    // Amina's session is dead: switching back to her makes a new one.
+    switchStaff();
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(true);
+    sessions.releaseAll();
+  });
+
+  it("the offline start-up's 401 signs the person out, like any request's", async () => {
+    const core = {
+      retrySync: vi.fn(async () => ({})),
+      installBootstrap: vi.fn(async () => {
+        throw new Error("never reached: Yetu refused");
+      }),
+    } as unknown as LocalPosCore;
+    const { yetu } = await startTill({ core });
+    const start = yetu.hold("/api/v1/pos/offline/bootstrap");
+    await signIn("baraka", "222222");
+    await signedInWithYetu("baraka");
+    await waitFor(() => expect(start.waiting()).toBe(1));
+    yetu.remove("baraka");
+    start.releaseAll();
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    expect(screen.getByTestId("error").textContent).toMatch(new RegExp(`^${SIGNED_OUT_PREFIX}`));
+  });
+
+  it("the offline start-up is never asked for without Yetu's session", async () => {
+    const core = { retrySync: vi.fn(async () => ({})), installBootstrap: vi.fn() } as unknown as LocalPosCore;
+    const { yetu } = await startTill({ core });
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    const start = yetu.hold("/api/v1/pos/offline/bootstrap");
+    await signIn("baraka", "222222");
+    await act(async () => {
+      await device().prepareOffline();
+    });
+    expect(start.waiting()).toBe(0);
+    expect(core.retrySync).not.toHaveBeenCalled();
+    sessions.releaseAll();
+    start.releaseAll();
+    await signedInWithYetu("baraka");
   });
 });
 
@@ -448,6 +635,88 @@ describe("6. switching back reuses the session", () => {
     sessions.releaseAll();
     await signedInWithYetu("amina");
     expect(yetu.calls("/api/v1/pos/sessions")).toHaveLength(sessionsBefore + 1);
+  });
+});
+
+describe("6b. a kept session, only where it belongs and only while Yetu can be reached", () => {
+  it("switched back with the line down: the kept session can't sell, so the person carries on with the offline lease", async () => {
+    const { yetu, offline } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    leaseSaysYes(offline, "amina");
+    yetu.goOffline();
+    await signIn("amina", "111111");
+    await waitFor(() => expect(getOperationalSession()?.mode).toBe("offline-cash"));
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(offline.authenticateStaff).toHaveBeenCalledTimes(1);
+    expect(offline.authenticateStaff).toHaveBeenCalledWith("amina", "111111");
+  });
+
+  it("switched back with the line down and no offline lease for them: signed out, saying why", async () => {
+    const { yetu } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    yetu.goOffline();
+    await signIn("amina", "111111");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    expect(screen.getByTestId("error")).toHaveTextContent("That staff number or offline PIN was not accepted.");
+    expect(getOperationalSession()).toBeNull();
+  });
+
+  it("a kept session from before the till moved is not used for the new place", async () => {
+    const { yetu, kit } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    const before = getOperationalSession()!.token;
+    switchStaff();
+    yetu.movePlace("prop-2", "outlet-2");
+    const kitsBefore = yetu.calls("/api/v1/pos/device/sign-in-kit").length;
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/sign-in-kit").length).toBeGreaterThan(kitsBefore));
+    await settle();
+    expect(kit.people()).toContain("amina");
+
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(true);
+    expect(getOperationalSession()?.propertyId).toBe("prop-2");
+    sessions.releaseAll();
+    await signedInWithYetu("amina");
+    expect(getOperationalSession()?.token).not.toBe(before);
+  });
+
+  it("the place of a session Yetu gave for another till is not remembered", async () => {
+    const { yetu, kit, store } = await startTill({ placeKnown: false, kitWithoutPlace: true });
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    yetu.answerForTerminal("another-till");
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    await settle();
+    expect((await storedIdentity(store)).propertyId).toBeUndefined();
+    switchStaff();
+    yetu.answerForTerminal(TERMINAL_ID);
+    await signIn("amina", "111111");
+    // Still no place on the till or the kit: Yetu first again, a new session.
+    await signedInWithYetu("amina");
+    expect(getOperationalSession()?.terminalId).toBe(TERMINAL_ID);
+    await waitFor(async () => expect((await storedIdentity(store)).propertyId).toBe(PROPERTY_ID));
+  });
+
+  it("a kept session whose till is not this one is not used again", async () => {
+    const { yetu } = await startTill();
+    yetu.answerForTerminal("another-till");
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    yetu.answerForTerminal(TERMINAL_ID);
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(true);
+    sessions.releaseAll();
+    await signedInWithYetu("amina");
   });
 });
 
