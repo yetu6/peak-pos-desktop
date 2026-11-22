@@ -61,34 +61,75 @@ describe("the sign-in kit boundary", () => {
     await expect(store.install({ signedKit: "k", signature: "s", keyId: "id" })).rejects.toBe("DISK_FULL");
   });
 
-  it("takes its nonce from the native store, and sends it with the device credential", async () => {
-    const invoke = vi.fn(async () => "nonce-from-the-till");
-    const store = createNativeSignInKit(invoke);
-    const send = vi.fn(async () => new Response(JSON.stringify({ signedKit: "k", signature: "s", keyId: "id" })));
-    const fetched = await fetchSignInKit(store, { baseUrl: "https://yetu.example", terminalId: "t-1", deviceCredential: "cred" }, send);
-    expect(invoke).toHaveBeenCalledWith("new_sign_in_kit_nonce");
-    expect(send).toHaveBeenCalledWith(
-      "https://yetu.example/api/v1/pos/device/sign-in-kit",
-      expect.objectContaining({ method: "POST" }),
-    );
-    const init = (send.mock.calls[0] as unknown as [string, RequestInit])[1];
-    expect(JSON.parse(init.body as string)).toEqual({
-      terminalId: "t-1",
-      deviceCredential: "cred",
-      nonce: "nonce-from-the-till",
+  const request = { baseUrl: "https://yetu.example", terminalId: "t-1", deviceCredential: "cred" };
+  const refusal = (code: string | null) =>
+    new Response(code ? JSON.stringify({ status: 401, code }) : "", { status: 401, headers: { "Content-Type": "application/problem+json" } });
+  const kitAnswer = () => new Response(JSON.stringify({ signedKit: "k", signature: "s", keyId: "id" }));
+
+  it("proves the device key with a fresh signed challenge before every fetch, and sends the kit's own nonce beside it", async () => {
+    const order: string[] = [];
+    const invoke = vi.fn(async () => {
+      order.push("nonce");
+      return "nonce-from-the-till";
     });
-    expect(fetched).toEqual({ kind: "kit", kit: { signedKit: "k", signature: "s", keyId: "id" } });
+    const store = createNativeSignInKit(invoke);
+    let challenges = 0;
+    const prove = vi.fn(async () => {
+      challenges += 1;
+      order.push("challenge");
+      return { challengeId: `challenge-${challenges}`, signature: `signed-${challenges}` };
+    });
+    const send = vi.fn(async (_url: string, _init: RequestInit) => {
+      order.push("kit");
+      return kitAnswer();
+    });
+    for (let i = 0; i < 2; i += 1) {
+      await expect(fetchSignInKit(store, request, send, prove)).resolves.toEqual({
+        kind: "kit",
+        kit: { signedKit: "k", signature: "s", keyId: "id" },
+      });
+    }
+    expect(invoke).toHaveBeenCalledWith("new_sign_in_kit_nonce");
+    expect(order).toEqual(["challenge", "nonce", "kit", "challenge", "nonce", "kit"]);
+    expect(send).toHaveBeenCalledWith("https://yetu.example/api/v1/pos/device/sign-in-kit", expect.objectContaining({ method: "POST" }));
+    expect(send.mock.calls.map(([, init]) => JSON.parse(init.body as string))).toEqual([
+      { terminalId: "t-1", deviceCredential: "cred", nonce: "nonce-from-the-till", challengeId: "challenge-1", signature: "signed-1" },
+      { terminalId: "t-1", deviceCredential: "cred", nonce: "nonce-from-the-till", challengeId: "challenge-2", signature: "signed-2" },
+    ]);
   });
 
-  it("says the till is not paired on a 401 and throws on any other failure", async () => {
+  it("a refused challenge is tried once more with a new one; refused again, the fetch fails and nothing is cleared", async () => {
     const store = { newNonce: async () => "n" };
-    const request = { baseUrl: "https://yetu.example", terminalId: "t-1", deviceCredential: "cred" };
-    await expect(fetchSignInKit(store, request, async () => new Response("", { status: 401 }))).resolves.toEqual({
-      kind: "not-paired",
-    });
-    await expect(fetchSignInKit(store, request, async () => new Response("", { status: 503 }))).rejects.toThrow();
-    await expect(
-      fetchSignInKit(store, request, async () => new Response(JSON.stringify({ signature: "s" }))),
-    ).rejects.toThrow();
+    const prove = vi.fn(async () => ({ challengeId: `c-${prove.mock.calls.length}`, signature: "s" }));
+    const once = vi.fn().mockResolvedValueOnce(refusal("POS_CHALLENGE_INVALID")).mockResolvedValueOnce(kitAnswer());
+    await expect(fetchSignInKit(store, request, once, prove)).resolves.toMatchObject({ kind: "kit" });
+    expect(prove).toHaveBeenCalledTimes(2);
+    expect(once).toHaveBeenCalledTimes(2);
+
+    prove.mockClear();
+    const always = vi.fn(async () => refusal("POS_CHALLENGE_INVALID"));
+    await expect(fetchSignInKit(store, request, always, prove)).rejects.toThrow(/POS_CHALLENGE_INVALID/);
+    expect(always).toHaveBeenCalledTimes(2);
+  });
+
+  it("only Yetu saying the till is not its own is 'not paired': on the kit route, or when it gives no challenge", async () => {
+    const store = { newNonce: async () => "n" };
+    const prove = vi.fn(async () => ({ challengeId: "c", signature: "s" }));
+    const device = vi.fn(async () => refusal("POS_DEVICE_UNAUTHORIZED"));
+    await expect(fetchSignInKit(store, request, device, prove)).resolves.toEqual({ kind: "not-paired" });
+    expect(device).toHaveBeenCalledTimes(1);
+
+    const never = vi.fn(async () => kitAnswer());
+    await expect(fetchSignInKit(store, request, never, async () => null)).resolves.toEqual({ kind: "not-paired" });
+    expect(never).not.toHaveBeenCalled();
+  });
+
+  it("any other refusal or failure throws, so the till keeps the kit it has", async () => {
+    const store = { newNonce: async () => "n" };
+    const prove = async () => ({ challengeId: "c", signature: "s" });
+    await expect(fetchSignInKit(store, request, async () => refusal(null), prove)).rejects.toThrow();
+    await expect(fetchSignInKit(store, request, async () => refusal("SOMETHING_ELSE"), prove)).rejects.toThrow();
+    await expect(fetchSignInKit(store, request, async () => new Response("", { status: 503 }), prove)).rejects.toThrow();
+    await expect(fetchSignInKit(store, request, async () => new Response(JSON.stringify({ signature: "s" })), prove)).rejects.toThrow();
   });
 });

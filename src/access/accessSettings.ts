@@ -79,6 +79,17 @@ export const SIGN_IN_KIT_REFRESH_MS = 5 * 60_000;
 export const KEPT_SESSION_MIN_LEFT_MS = 60_000;
 
 /**
+ * access.keptSessionIdleMs: and only while it was last used less than this
+ * long ago. Yetu ends a session nobody used for 30 minutes (fbc-peak
+ * pos_resolve_staff_session, migrations/00011: last_seen_at > now() -
+ * interval '30 minutes'), so one kept longer would open the till and then
+ * sign the person out. 25 minutes leaves 5 for the till's clock and the
+ * answer's trip; past it the till still opens at once on the kit, with a new
+ * session made behind it.
+ */
+export const KEPT_SESSION_IDLE_MS = 25 * 60_000;
+
+/**
  * access.challengeReuseMinLeftMs: the sign-in uses the challenge the lock
  * screen already fetched (one round trip instead of two) only while it has at
  * least this long left, so it has not run out by the time Yetu reads it (a

@@ -426,15 +426,27 @@ async function signedChallenge(args: DeviceProof): Promise<{ challengeId: string
     if (args.previouslyApproved) throw new DeviceRevokedError();
     throw new DeviceNotApprovedError();
   }
-  let signature: string;
-  if (args.signChallenge) {
-    signature = await args.signChallenge(challenge.nonce);
-  } else if (args.privateKeyPkcs8) {
-    signature = await signChallengeNonce(args.privateKeyPkcs8, challenge.nonce);
-  } else {
-    throw new Error("Device signing authority is unavailable");
-  }
-  return { challengeId: challenge.challengeId, signature };
+  return { challengeId: challenge.challengeId, signature: await signNonce(args, challenge.nonce) };
+}
+
+/** The till's device key signs a challenge's nonce: natively in the till, with the test key elsewhere. */
+async function signNonce(args: DeviceProof, nonce: string): Promise<string> {
+  if (args.signChallenge) return args.signChallenge(nonce);
+  if (args.privateKeyPkcs8) return signChallengeNonce(args.privateKeyPkcs8, nonce);
+  throw new Error("Device signing authority is unavailable");
+}
+
+/**
+ * Proof that this till holds its device key, for a request that carries no
+ * staff session (the sign-in kit): a fresh device challenge from Yetu, used
+ * once, signed with the key. The same proof POST /pos/sessions takes; never
+ * the lock screen's challenge, which the next sign-in signs. Null: Yetu gave
+ * no challenge (401), so it no longer knows this till.
+ */
+export async function proveDeviceKey(args: DeviceProof): Promise<{ challengeId: string; signature: string } | null> {
+  const challenge = await issueChallenge(args.baseUrl, args.terminalId ?? "", args.deviceCredential ?? args.deviceCode);
+  if (!challenge) return null;
+  return { challengeId: challenge.challengeId, signature: await signNonce(args, challenge.nonce) };
 }
 
 export async function createStaffSession(args: DeviceProof & {

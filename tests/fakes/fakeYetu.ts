@@ -6,11 +6,15 @@
  *   (pos_resolve_device_challenge finds no live terminal), checks the PIN, counts wrong
  *   ones and pauses a person at 5 (lockoutDuration), and refuses a removed person, all as 401;
  * - every /pos route needs a live session token (RequireSession): a removed person's,
- *   or one ended by a new PIN (00159), answers 401;
+ *   one ended by a new PIN (00159), or one unused for 30 minutes (pos_resolve_staff_session,
+ *   00011) answers 401;
+ * - a sign-in and a kit request prove the device key: the challenge nonce signed with the
+ *   till's Ed25519 key (checked once the test names the till's public key);
  * - the sign-in kit (Plan C Task 2) lists the till's people with their till copy and
- *   names the till's place (an older Yetu's kit did not),
- *   needs the device credential (401 once the till is revoked), and is 404 on an old
- *   Yetu or 503 without a signer;
+ *   names the till's place (an older Yetu's kit did not), needs the device credential
+ *   (401 POS_DEVICE_UNAUTHORIZED once the till is revoked) and a fresh signed device
+ *   challenge (401 POS_CHALLENGE_INVALID otherwise), and is 404 on an old Yetu or 503
+ *   without a signer;
  * - the menu has an ETag for each role and answers If-None-Match with 304; behind
  *   Yetu's edge (zstd/gzip) the tag comes back weak, W/"…" (Task 3), and only that
  *   exact string matches.
@@ -25,6 +29,8 @@ export const DEVICE_CREDENTIAL = "device-secret";
 export const PLACE = { propertyName: "Casa Test", outletName: "Bar", terminalName: "Main till" };
 
 const SESSION_LIFE_MS = 8 * 60 * 60 * 1000;
+/** pos_resolve_staff_session refuses a session whose last_seen_at is older than this. */
+const SESSION_IDLE_LIMIT_MS = 30 * 60 * 1000;
 const CHALLENGE_LIFE_MS = 2 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const BASE_LOCKOUT_MS = 60_000;
@@ -70,6 +76,13 @@ function problem(status: number, code: string, title: string, detail: string): R
   });
 }
 
+function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 function base64Url(text: string): string {
   return btoa(unescape(encodeURIComponent(text))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
@@ -77,7 +90,8 @@ function base64Url(text: string): string {
 export function createFakeYetu(
   people: FakePerson[],
   {
-    now = Date.now,
+    // Read late, so a test that moves Date.now moves Yetu's clock too.
+    now = () => Date.now(),
     sessionLifeMs = SESSION_LIFE_MS,
     weakTags = false,
     kitWithoutPlace = false,
@@ -85,9 +99,16 @@ export function createFakeYetu(
 ) {
   const staff = new Map(people.map((person) => [person.staffId, { failedAttempts: 0, pinVersion: 1, ...person }]));
   const challenges = new Map<string, { expiresAtMs: number; used: boolean }>();
-  const tokens = new Map<string, { staffId: string; ended: boolean; expiresAtMs: number }>();
+  const tokens = new Map<string, { staffId: string; ended: boolean; expiresAtMs: number; lastUsedMs: number }>();
+  const challengeNonces = new Map<string, string>();
+  let deviceKey: CryptoKey | null = null;
+  let spoiledKitChallenges = 0;
+  const answerStatus = new Map<string, number>();
+  let offlineBootstrapOk = false;
   const seen: SeenRequest[] = [];
   const holds: Held[] = [];
+  // Answers Yetu has already worked out, held on their way back (they say what was true when asked).
+  const answerHolds: Held[] = [];
   const streams: Array<ReadableStreamDefaultController<Uint8Array>> = [];
   let offline = false;
   let revoked = false;
@@ -109,8 +130,26 @@ export function createFakeYetu(
     const raw = headers.get("Authorization");
     const token = raw?.startsWith("Bearer ") ? raw.slice(7) : null;
     const record = token ? tokens.get(token) : undefined;
-    const live = Boolean(record && !record.ended && record.expiresAtMs > now() && !revoked);
+    const live = Boolean(
+      record && !record.ended && record.expiresAtMs > now() && now() - record.lastUsedMs < SESSION_IDLE_LIMIT_MS && !revoked,
+    );
+    // Each request Yetu resolves counts as a use (last_seen_at = now()).
+    if (live && record) record.lastUsedMs = now();
     return { staffId: record?.staffId ?? null, token, live };
+  }
+
+  /** The challenge is Yetu's, unused, in time, and its nonce is signed with this till's key. */
+  async function challengeProven(challengeId: unknown, signature: unknown): Promise<boolean> {
+    const challenge = typeof challengeId === "string" ? challenges.get(challengeId) : undefined;
+    if (!challenge || challenge.used || challenge.expiresAtMs <= now()) return false;
+    challenge.used = true;
+    if (!deviceKey) return true;
+    if (typeof signature !== "string" || !signature) return false;
+    try {
+      return await crypto.subtle.verify({ name: "Ed25519" }, deviceKey, fromBase64Url(signature), fromBase64Url(challengeNonces.get(challengeId as string)!));
+    } catch {
+      return false;
+    }
   }
 
   function listed() {
@@ -149,12 +188,11 @@ export function createFakeYetu(
     };
   }
 
-  function signIn(body: { challengeId?: string; staffId?: string; pin?: string }): Response {
-    const challenge = body.challengeId ? challenges.get(body.challengeId) : undefined;
-    if (revoked || !challenge || challenge.used || challenge.expiresAtMs <= now()) {
+  async function signIn(body: { challengeId?: string; signature?: string; staffId?: string; pin?: string }): Promise<Response> {
+    // A revoked till's challenge resolves to no live terminal: refused before any PIN is read.
+    if (revoked || !(await challengeProven(body.challengeId, body.signature))) {
       return problem(401, "POS_CHALLENGE_INVALID", "POS authentication failed.", "Start a new device challenge and try again.");
     }
-    challenge!.used = true;
     const person = body.staffId ? staff.get(body.staffId) : undefined;
     const refused = () =>
       problem(401, "POS_PIN_UNAUTHORIZED", "POS authentication failed.", "Start a new device challenge and try again.");
@@ -169,7 +207,7 @@ export function createFakeYetu(
     const signedIn = answerAs?.asked === person.staffId ? staff.get(answerAs.answered)! : person;
     const token = `ops_${signedIn.staffId}_${sessionCount}_${"x".repeat(32)}`;
     const expiresAtMs = now() + sessionLifeMs;
-    tokens.set(token, { staffId: signedIn.staffId, ended: false, expiresAtMs });
+    tokens.set(token, { staffId: signedIn.staffId, ended: false, expiresAtMs, lastUsedMs: now() });
     return answer(
       {
         token,
@@ -188,15 +226,19 @@ export function createFakeYetu(
     );
   }
 
-  function route(method: string, path: string, headers: Headers, body: any): Response {
+  async function route(method: string, path: string, headers: Headers, body: any): Promise<Response> {
+    const forced = answerStatus.get(path);
+    if (forced) return problem(forced, "UNAVAILABLE", "Yetu is not answering", "Try again in a moment.");
     if (path === "/api/v1/pos/device/challenges") {
       if (revoked || body?.deviceCredential !== DEVICE_CREDENTIAL) return problem(401, "POS_DEVICE_UNAUTHORIZED", "Unauthorized", "Re-pair this terminal.");
       issued += 1;
       const challengeId = `challenge-${issued}`;
       challenges.set(challengeId, { expiresAtMs: now() + CHALLENGE_LIFE_MS, used: false });
+      const nonce = base64Url(`nonce-${issued}-${"n".repeat(24)}`);
+      challengeNonces.set(challengeId, nonce);
       return answer({
         challengeId,
-        nonce: base64Url(`nonce-${issued}-${"n".repeat(24)}`),
+        nonce,
         expiresAt: new Date(now() + CHALLENGE_LIFE_MS).toISOString(),
         staff: listed().map((person) => ({ id: person.staffId, displayName: person.displayName, needsSetup: false })),
         ...PLACE,
@@ -209,6 +251,11 @@ export function createFakeYetu(
       if (kitRoute === "no-signer") return problem(503, "OFFLINE_SIGNER_MISSING", "Unavailable", "This server signs no offline authority.");
       if (kitRoute === "broken") return problem(500, "INTERNAL", "Something went wrong", "Try again.");
       if (typeof body?.nonce !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(body.nonce)) return problem(400, "BAD_REQUEST", "Bad request", "Invalid nonce.");
+      const proven = await challengeProven(body?.challengeId, body?.signature);
+      if (!proven || spoiledKitChallenges > 0) {
+        spoiledKitChallenges = Math.max(0, spoiledKitChallenges - 1);
+        return problem(401, "POS_CHALLENGE_INVALID", "POS authentication failed.", "Start a new device challenge and try again.");
+      }
       return answer({ signedKit: base64Url(JSON.stringify(kitPayload(body.nonce))), signature: "fake-signature", keyId: "key-1" });
     }
     if (path.endsWith("/heartbeat")) return new Response(null, { status: 204 });
@@ -240,6 +287,7 @@ export function createFakeYetu(
       );
     }
     if (path === "/api/v1/pos/offline/bootstrap") {
+      if (offlineBootstrapOk) return answer({ authorization: {}, catalog: {} });
       return problem(409, "OFFLINE_SIGN_IN_REQUIRED", "No open shift", "Open a shift first.");
     }
     if (method === "GET") return answer({ items: [], askedBy: person.staffId });
@@ -257,7 +305,10 @@ export function createFakeYetu(
     if (offline) throw new TypeError("Failed to fetch");
     const who = whoseToken(headers);
     seen.push({ method, path: url.pathname, staffId: who.staffId, token: who.token, ifNoneMatch: headers.get("If-None-Match"), body });
-    return route(method, url.pathname, headers, body);
+    const response = await route(method, url.pathname, headers, body);
+    const late = answerHolds.find((held) => held.path === url.pathname);
+    if (late) await new Promise<void>((release) => late.waiting.push(release));
+    return response;
   }
 
   return {
@@ -283,9 +334,26 @@ export function createFakeYetu(
         },
       };
     },
+    /** Like hold, but Yetu answers first and the answer is held on its way back. */
+    holdAnswers(path: string) {
+      const held: Held = { path, waiting: [] };
+      answerHolds.push(held);
+      return {
+        waiting: () => held.waiting.length,
+        releaseAt(index: number) {
+          const [release] = held.waiting.splice(index, 1);
+          release?.();
+        },
+        releaseAll() {
+          answerHolds.splice(answerHolds.indexOf(held), 1);
+          held.waiting.splice(0).forEach((release) => release());
+        },
+      };
+    },
     /** After a test: every request still held goes on, so nothing is left waiting for the next test. */
     releaseEverything() {
       holds.splice(0).forEach((held) => held.waiting.splice(0).forEach((release) => release()));
+      answerHolds.splice(0).forEach((held) => held.waiting.splice(0).forEach((release) => release()));
     },
     /** Removed in the office: off the lists, their sessions end. */
     remove(staffId: string) {
@@ -301,6 +369,23 @@ export function createFakeYetu(
     },
     revokeTill() {
       revoked = true;
+    },
+    /** The till's device key, as paired: from now on every challenge must be signed with it. */
+    async knowDeviceKey(publicKeySpki: string) {
+      deviceKey = await crypto.subtle.importKey("spki", fromBase64Url(publicKeySpki), { name: "Ed25519" }, false, ["verify"]);
+    },
+    /** A fault: the next `count` kit requests find their challenge spent. */
+    spoilKitChallenges(count: number) {
+      spoiledKitChallenges = count;
+    },
+    /** A fault: `path` answers `status` (a 503, say) until set back to 0. */
+    answerWith(path: string, status: number) {
+      if (status) answerStatus.set(path, status);
+      else answerStatus.delete(path);
+    },
+    /** The offline start-up is given (a shift is open on the till). */
+    giveOfflineStart(on = true) {
+      offlineBootstrapOk = on;
     },
     /** The till now sells at another property and outlet: its sessions and its next kit say so. */
     movePlace(propertyId: string, outletId: string) {

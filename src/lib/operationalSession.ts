@@ -108,6 +108,18 @@ let nextKey = 1;
 let onEnded: ((end: SignInEnd, session: OperationalSession) => void) | null = null;
 let onTokenRefused: ((session: OperationalSession) => void) | null = null;
 const keys = new WeakMap<OperationalSession, number>();
+// When each session last went to Yetu (ms): Yetu ends one left unused for 30 minutes.
+const lastUse = new WeakMap<OperationalSession, number>();
+
+/** A request with `session`'s token was answered by Yetu (or Yetu just made the session): Yetu counts it as used now. */
+export function noteSessionUsed(session: OperationalSession): void {
+  if (session.token) lastUse.set(session, Date.now());
+}
+
+/** When `session` last went to Yetu, as far as this till knows (undefined: never). */
+export function sessionLastUsedAt(session: OperationalSession): number | undefined {
+  return lastUse.get(session);
+}
 
 function signInFor(session: OperationalSession, state: SignIn["state"]): SignIn {
   let settle!: () => void;
@@ -146,6 +158,8 @@ export function getOperationalSession(): OperationalSession | null {
 export function setOperationalSession(session: OperationalSession | null): void {
   end(current);
   current = session ? signInFor(session, "confirmed") : null;
+  // A session Yetu just gave has just been used; one kept for switching back keeps its own last use.
+  if (session && !lastUse.has(session)) noteSessionUsed(session);
 }
 
 /**
@@ -199,6 +213,7 @@ export function confirmPendingSignIn(pending: PendingSignIn, server: Operational
     outletName: server.outletName ?? session.outletName,
   });
   signIn.state = "confirmed";
+  noteSessionUsed(session);
   if (signIn.timer) clearTimeout(signIn.timer);
   signIn.timer = null;
   signIn.settle();

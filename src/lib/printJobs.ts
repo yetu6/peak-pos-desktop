@@ -1,7 +1,7 @@
 import { PRINT_RECOVERY_WORDS } from "../print/printQueueWords";
 import { getApiBaseUrl } from "./peakConfig";
 import { getOperationalSession, sessionForRequest, type OperationalSession } from "./operationalSession";
-import { noteSessionEnded } from "./api";
+import { noteSessionAnswer } from "./api";
 import { restRequestHeaders } from "./restAuth";
 import { devIdentityFromEnv, type DevIdentity } from "./env";
 import {
@@ -83,9 +83,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: { ...headers(sentUnder?.session ?? null), ...(init.headers as Record<string, string> | undefined) },
   });
+  if (response.ok) noteSessionAnswer(sentUnder, response.status, null);
   if (!response.ok) {
     const body = await response.text();
-    noteSessionEnded(sentUnder, response.status, problemFrom(body));
+    noteSessionAnswer(sentUnder, response.status, problemFrom(body));
     throw new PrintJobRequestError(response.status, body || `Print job request failed (${response.status})`);
   }
   if (response.status === 204) return undefined as T;

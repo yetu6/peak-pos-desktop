@@ -114,6 +114,8 @@ async function startTill(
   const kit = createFakeSignInKit(TERMINAL_ID);
   const offline = offlineParts();
   const keys = await generateDeviceKeyPair();
+  // Yetu knows the till's device key from its pairing: every challenge it answers must be signed with it.
+  await yetu.knowDeviceKey(keys.publicKeySpki);
   // A till that has signed somebody in before knows its place; one just updated may not.
   const place = options.placeKnown === false ? {} : { propertyId: PROPERTY_ID, outletId: OUTLET_ID, tenantId: TENANT_ID };
   const store = memoryStore(
@@ -129,6 +131,8 @@ async function startTill(
     </QueryClientProvider>,
   );
   await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+  // A till where Yetu gives kits has its kit before anyone types a PIN (fetched at its start).
+  if (!options.kitRoute || options.kitRoute === "kit") await waitFor(() => expect(kit.hasKit()).toBe(true));
   return { yetu, kit, offline, queryClient, store };
 }
 
@@ -178,6 +182,7 @@ async function settle() {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   // A test that failed part-way leaves requests held: they go on, so its sign-in finishes and the next test starts clean.
   seen.yetu?.releaseEverything();
   seen.yetu = null;
@@ -384,19 +389,80 @@ describe("3b. answers that come after a switch", () => {
     await signIn("amina", "111111");
     await signedInWithYetu("amina");
     switchStaff();
-    // Moved in the office; this till's kit still names the old place, and its next kit is slow to come.
+    // Moved in the office; this till's kit still names the old place, its next kit is slow to come, and the
+    // answer names another till, so the new place is not even remembered here: only clearing the kept sessions
+    // stops Amina's old one being used again.
     yetu.movePlace("prop-2", "outlet-2");
+    yetu.answerForTerminal("another-till");
     const kits = yetu.hold("/api/v1/pos/device/sign-in-kit");
     await signIn("baraka", "222222");
     await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
     expect(screen.getByTestId("error")).toHaveTextContent(`${SIGNED_OUT_PREFIX}this till now sells somewhere else.`);
 
     // Amina's session was for the old place: not used again, though the old kit still agrees with it.
+    yetu.answerForTerminal(TERMINAL_ID);
     const sessions = yetu.hold("/api/v1/pos/sessions");
     await signIn("amina", "111111");
     expect(device().serverSessionPending).toBe(true);
     sessions.releaseAll();
     kits.releaseAll();
+  });
+
+  it("after Yetu names a new place, that place is used over an older kit's until a newer kit comes", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    yetu.movePlace("prop-2", "outlet-2");
+    const kits = yetu.hold("/api/v1/pos/device/sign-in-kit");
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    expect(screen.getByTestId("error")).toHaveTextContent(`${SIGNED_OUT_PREFIX}this till now sells somewhere else.`);
+
+    // The kit still says the old place; the till opens on the one Yetu just named, and Yetu agrees.
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(getOperationalSession()).toMatchObject({ propertyId: "prop-2", outletId: "outlet-2" });
+    sessions.releaseAll();
+    await signedInWithYetu("amina");
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    kits.releaseAll();
+    await waitFor(() => expect(kits.waiting()).toBe(0));
+    await settle();
+
+    // A kit asked for after that knows the place: from now on the kit's place wins again (here a further move).
+    switchStaff();
+    yetu.movePlace("prop-3", "outlet-3");
+    const kitsBefore = yetu.calls("/api/v1/pos/device/sign-in-kit").length;
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/sign-in-kit").length).toBeGreaterThan(kitsBefore));
+    await settle();
+    const again = yetu.hold("/api/v1/pos/sessions");
+    await signIn("baraka", "222222");
+    expect(getOperationalSession()).toMatchObject({ propertyId: "prop-3", outletId: "outlet-3" });
+    again.releaseAll();
+    await signedInWithYetu("baraka");
+  });
+
+  it("a kit Yetu worked out before it named the new place does not undo it", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    // A kit fetch is answered for the old place, and the answer is slow to arrive.
+    const stale = yetu.holdAnswers("/api/v1/pos/device/sign-in-kit");
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(stale.waiting()).toBe(1));
+    yetu.movePlace("prop-2", "outlet-2");
+    await signIn("baraka", "222222");
+    await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("locked"));
+    // The old kit's answer comes in after Yetu named the new place.
+    stale.releaseAt(0);
+    await settle();
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(getOperationalSession()).toMatchObject({ propertyId: "prop-2", outletId: "outlet-2" });
+    sessions.releaseAll();
+    stale.releaseAll();
+    await signedInWithYetu("amina");
   });
 
   it("Yetu answering a sign-in with someone else's session signs the person out at once, and that session is never used", async () => {
@@ -717,6 +783,194 @@ describe("6b. a kept session, only where it belongs and only while Yetu can be r
     expect(device().serverSessionPending).toBe(true);
     sessions.releaseAll();
     await signedInWithYetu("amina");
+  });
+});
+
+describe("6c. a kept session Yetu would have ended: 30 minutes unused", () => {
+  const MINUTE = 60_000;
+  /** Moves the till's clock (and Yetu's, which reads Date.now late) on by `ms`. */
+  function later(ms: number) {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + ms);
+  }
+
+  it("unused for 24 minutes: used again at once, and Yetu takes it", async () => {
+    const { yetu } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    const token = getOperationalSession()!.token;
+    switchStaff();
+    later(24 * MINUTE);
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(false);
+    expect(getOperationalSession()?.token).toBe(token);
+    expect((await createApiClient().GET<{ askedBy: string }>("/api/v1/pos/orders")).data?.askedBy).toBe("amina");
+    expect(yetu.calls("/api/v1/pos/orders").at(-1)?.token).toBe(token);
+  });
+
+  it("unused for 26 minutes: the kit still opens the till at once, with a new session made behind it", async () => {
+    const { yetu } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    const token = getOperationalSession()!.token;
+    switchStaff();
+    later(26 * MINUTE);
+    const sessions = yetu.hold("/api/v1/pos/sessions");
+    await signIn("amina", "111111");
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(device().serverSessionPending).toBe(true);
+    sessions.releaseAll();
+    await signedInWithYetu("amina");
+    expect(getOperationalSession()?.token).not.toBe(token);
+  });
+
+  it("every request with the session counts as a use", async () => {
+    await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    const token = getOperationalSession()!.token;
+    later(20 * MINUTE);
+    await createApiClient().GET("/api/v1/pos/orders");
+    switchStaff();
+    vi.restoreAllMocks();
+    later(40 * MINUTE);
+    // 40 minutes since she signed in, 20 since her last request: still Yetu's.
+    await signIn("amina", "111111");
+    expect(device().serverSessionPending).toBe(false);
+    expect(getOperationalSession()?.token).toBe(token);
+  });
+});
+
+describe("6d. a kept session's online check, when the till changes hands meanwhile", () => {
+  it("the line drops while Amina's check is out and Baraka signs in: her lease is never checked, he stays", async () => {
+    const { yetu, offline } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    leaseSaysYes(offline, "amina");
+    const shift = yetu.hold("/api/v1/pos/shifts/current");
+    await signIn("amina", "111111");
+    await waitFor(() => expect(shift.waiting()).toBe(1));
+    switchStaff();
+    await signIn("baraka", "222222");
+    await signedInWithYetu("baraka");
+    yetu.goOffline();
+    shift.releaseAll();
+    await settle();
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(getOperationalSession()?.staffId).toBe("baraka");
+    expect(offline.authenticateStaff).not.toHaveBeenCalled();
+  });
+
+  it("Baraka signs in while Amina's lease check is running: he stays, and the lease's user is cleared again", async () => {
+    const { yetu, offline } = await startTill();
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    switchStaff();
+    leaseSaysYes(offline, "amina");
+    const said = vi.mocked(offline.authenticateStaff).getMockImplementation()!;
+    let leaseAnswers!: () => void;
+    offline.authenticateStaff = vi.fn((staffId: string, pin: string) => new Promise((resolve) => {
+      leaseAnswers = () => resolve(said(staffId, pin));
+    })) as never;
+    yetu.goOffline();
+    await signIn("amina", "111111");
+    await waitFor(() => expect(offline.authenticateStaff).toHaveBeenCalledTimes(1));
+    yetu.goOffline(false);
+    switchStaff();
+    await signIn("baraka", "222222");
+    await signedInWithYetu("baraka");
+    const clearedBefore = vi.mocked(offline.clearStaffSession).mock.calls.length;
+    await act(async () => leaseAnswers());
+    await settle();
+    expect(screen.getByTestId("phase")).toHaveTextContent("ready");
+    expect(getOperationalSession()?.staffId).toBe("baraka");
+    expect(getOperationalSession()?.mode).not.toBe("offline-cash");
+    expect(vi.mocked(offline.clearStaffSession).mock.calls.length).toBeGreaterThan(clearedBefore);
+  });
+
+  it("a slow Yetu error on the check while the till gets ready for offline: the PIN is checked on the lease once", async () => {
+    const core = {
+      retrySync: vi.fn(async () => ({})),
+      installBootstrap: vi.fn(async () => ({
+        authorization: { state: "STAGED", hardExpiresAt: Date.now() + 60_000, staffCount: 1, catalogVersion: "v1", catalogDigest: "d", prerequisite: null },
+        catalog: { state: "ACTIVE", snapshotId: "snap-1", version: "v1", digest: "d", productCount: 0 },
+      })),
+    } as unknown as LocalPosCore;
+    const { yetu, offline } = await startTill({ core });
+    yetu.giveOfflineStart();
+    leaseSaysYes(offline, "amina");
+    await signIn("amina", "111111");
+    await signedInWithYetu("amina");
+    await waitFor(() => expect(offline.authenticateStaff).toHaveBeenCalledTimes(1));
+    switchStaff();
+    const checksBefore = vi.mocked(offline.authenticateStaff).mock.calls.length;
+    const shift = yetu.hold("/api/v1/pos/shifts/current");
+    yetu.answerWith("/api/v1/pos/shifts/current", 503);
+    await signIn("amina", "111111");
+    // Getting ready for offline checks the PIN on the lease; then Yetu's error comes back on the shift read.
+    await waitFor(() => expect(vi.mocked(offline.authenticateStaff).mock.calls.length).toBe(checksBefore + 1));
+    shift.releaseAll();
+    await waitFor(() => expect(getOperationalSession()?.mode).toBe("offline-cash"));
+    expect(vi.mocked(offline.authenticateStaff).mock.calls.length).toBe(checksBefore + 1);
+  });
+});
+
+describe("6e. a kit request proves the device key", () => {
+  it("each fetch first asks for a fresh device challenge and signs it with the till's key", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/sign-in-kit").length).toBeGreaterThan(1));
+    const order = yetu.seen.map((request) => request.path);
+    const kits = yetu.calls("/api/v1/pos/device/sign-in-kit");
+    const ids = kits.map((request) => (request.body as { challengeId: string }).challengeId);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const request of kits) {
+      const body = request.body as { challengeId: string; signature: string; nonce: string };
+      expect(body.signature).toMatch(/^[A-Za-z0-9_-]{86}$/);
+      expect(body.nonce).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      // The challenge was asked for just before, and its nonce is not the kit's.
+      const at = yetu.seen.indexOf(request);
+      expect(order.slice(0, at)).toContain("/api/v1/pos/device/challenges");
+    }
+  });
+
+  it("a kit signed with another key is never given: the till keeps what it has and clears nothing", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("amina"));
+    const stranger = await generateDeviceKeyPair();
+    await yetu.knowDeviceKey(stranger.publicKeySpki);
+    yetu.remove("grace");
+    const kitsBefore = yetu.calls("/api/v1/pos/device/sign-in-kit").length;
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/sign-in-kit").length).toBe(kitsBefore + 2));
+    await settle();
+    expect(kit.hasKit()).toBe(true);
+    expect(kit.people()).toContain("grace");
+  });
+
+  it("a refused challenge is tried once more with a new one, and a kit refused twice is kept", async () => {
+    const { yetu, kit } = await startTill();
+    await waitFor(() => expect(kit.people()).toContain("grace"));
+    await waitFor(() => expect(yetu.openRosterStreams()).toBeGreaterThan(0));
+    yetu.remove("grace");
+    yetu.spoilKitChallenges(1);
+    let before = yetu.calls("/api/v1/pos/device/sign-in-kit").length;
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(kit.people()).not.toContain("grace"));
+    expect(yetu.calls("/api/v1/pos/device/sign-in-kit")).toHaveLength(before + 2);
+
+    yetu.remove("baraka");
+    yetu.spoilKitChallenges(2);
+    before = yetu.calls("/api/v1/pos/device/sign-in-kit").length;
+    act(() => yetu.rosterChanged());
+    await waitFor(() => expect(yetu.calls("/api/v1/pos/device/sign-in-kit")).toHaveLength(before + 2));
+    await settle();
+    expect(kit.hasKit()).toBe(true);
+    expect(kit.people()).toContain("baraka");
   });
 });
 

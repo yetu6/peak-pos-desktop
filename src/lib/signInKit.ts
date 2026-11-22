@@ -151,33 +151,74 @@ export interface SignInKitRequest {
 
 export type FetchedSignInKit =
   | { kind: "kit"; kit: SignedSignInKit }
-  /** 401: Yetu no longer knows this till (revoked, unpaired, or a bad credential). */
+  /** Yetu no longer knows this till (revoked, unpaired, or a bad credential): POS_DEVICE_UNAUTHORIZED. */
   | { kind: "not-paired" };
 
 type YetuFetch = (url: string, init: RequestInit) => Promise<Response>;
 
+/** A device challenge signed with the till's device key (deviceAuth.proveDeviceKey); null when Yetu gave none. */
+export type ProveDeviceKey = () => Promise<{ challengeId: string; signature: string } | null>;
+
+/**
+ * Yetu's refusal codes on the kit route (fbc-peak internal/pos/http.go
+ * SignInKit). Only the first means this till is not Yetu's; the second is a
+ * spent, expired or wrong challenge, which a new challenge answers.
+ */
+export const KIT_DEVICE_REFUSED = "POS_DEVICE_UNAUTHORIZED";
+export const KIT_CHALLENGE_REFUSED = "POS_CHALLENGE_INVALID";
+
+async function problemCode(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { code?: unknown };
+    return typeof body?.code === "string" ? body.code : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Asks Yetu for this till's sign-in kit: POST /api/v1/pos/device/sign-in-kit
- * with `{terminalId, deviceCredential, nonce}`. The nonce comes from the native
- * store (`store.newNonce()`), never from here, and the request goes through the
- * native Yetu client, which sends only to this till's own Yetu.
+ * with `{terminalId, deviceCredential, nonce, challengeId, signature}`. The
+ * credential alone is not enough (the till keeps it where its web view can
+ * read it): each fetch also proves the device key with a fresh signed device
+ * challenge, as a sign-in does. `nonce` is the kit's own, from the native
+ * store (`store.newNonce()`), never the challenge's and never made here. The
+ * request goes through the native Yetu client, which sends only to this
+ * till's own Yetu. A refused challenge is tried once more with a new one; only
+ * Yetu saying the till itself is not its own clears anything (not-paired).
  */
 export async function fetchSignInKit(
   store: Pick<SignInKitStore, "newNonce">,
   request: SignInKitRequest,
   send: YetuFetch,
+  prove: ProveDeviceKey,
 ): Promise<FetchedSignInKit> {
-  const nonce = await store.newNonce();
-  const response = await send(`${request.baseUrl}/api/v1/pos/device/sign-in-kit`, {
-    method: "POST",
-    headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      terminalId: request.terminalId,
-      deviceCredential: request.deviceCredential,
-      nonce,
-    }),
-  });
-  if (response.status === 401) return { kind: "not-paired" };
+  for (let attempt = 1; ; attempt += 1) {
+    const proof = await prove();
+    if (!proof) return { kind: "not-paired" };
+    const nonce = await store.newNonce();
+    const response = await send(`${request.baseUrl}/api/v1/pos/device/sign-in-kit`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        terminalId: request.terminalId,
+        deviceCredential: request.deviceCredential,
+        nonce,
+        challengeId: proof.challengeId,
+        signature: proof.signature,
+      }),
+    });
+    if (response.status === 401) {
+      const code = await problemCode(response);
+      if (code === KIT_DEVICE_REFUSED) return { kind: "not-paired" };
+      if (code === KIT_CHALLENGE_REFUSED && attempt === 1) continue;
+      throw new Error(`The sign-in kit was refused (${code ?? "HTTP 401"})`);
+    }
+    return readKit(response);
+  }
+}
+
+async function readKit(response: Response): Promise<FetchedSignInKit> {
   if (!response.ok) throw new Error(`The sign-in kit failed with HTTP ${response.status}`);
   const body = (await response.json()) as Partial<SignedSignInKit>;
   if (!body?.signedKit || !body.signature || !body.keyId) {

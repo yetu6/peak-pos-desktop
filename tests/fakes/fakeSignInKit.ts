@@ -36,7 +36,7 @@ function decode(text: string): Kit {
   return JSON.parse(decodeURIComponent(escape(atob(base64)))) as Kit;
 }
 
-export function createFakeSignInKit(terminalId: string, now: () => number = Date.now) {
+export function createFakeSignInKit(terminalId: string, now: () => number = () => Date.now()) {
   let kit: Kit | null = null;
   let mark = 0;
   let nonce: string | null = null;
