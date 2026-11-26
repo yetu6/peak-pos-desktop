@@ -13,6 +13,9 @@ export type AccessNoticeKind =
   | "setup-code-expired"
   | "offline-pin-rejected"
   | "offline-pin-locked"
+  | "kit-pin-rejected"
+  | "kit-pin-locked"
+  | "signed-out"
   | "session-ended"
   | "idle-locked"
   | "unreachable"
@@ -155,11 +158,83 @@ export const KNOWN_PROVIDER_MESSAGES: readonly string[] = Object.keys(MESSAGES);
 
 const SOMETHING_WRONG: AccessNotice = { kind: "something-wrong", tone: "danger", words: "Something went wrong. Try again." };
 
+/**
+ * Plan C: the till opens on its own check of the PIN and Yetu makes the
+ * session behind it. When Yetu refuses (removed, locked, a new PIN, the till
+ * revoked) the person is signed out at once, and told so in Yetu's words.
+ */
+export const SIGNED_OUT_PREFIX = "Yetu signed you out: ";
+
+/**
+ * Yetu's codes whose own sentences are written for engineers ("POS
+ * authentication failed.", "Sign in again on the registered terminal."), and
+ * what the till says for them instead. Any other refusal is said in Yetu's
+ * own words.
+ */
+const SIGNED_OUT_REASONS: Record<string, string> = {
+  POS_PIN_UNAUTHORIZED: "your PIN wasn't accepted, or you can no longer sign in at this till. Ask a manager if this keeps happening.",
+  POS_CHALLENGE_INVALID: "Yetu couldn't confirm this till just now. Enter your PIN again.",
+  POS_SESSION_UNAUTHORIZED: "your sign-in has ended. Enter your PIN again.",
+  SESSION_EXPIRED: "your sign-in has ended. Enter your PIN again.",
+  UNAUTHENTICATED: "your sign-in has ended. Enter your PIN again.",
+  DEVICE_REVOKED: "this till was disconnected from your restaurant.",
+  POS_DEVICE_UNAUTHORIZED: "this till was disconnected from your restaurant.",
+};
+
+/** Yetu did not confirm the sign-in in time (SERVER_SESSION_WAIT_MS). */
+export const SIGNED_OUT_NO_ANSWER = "Yetu didn't answer in time, so nothing was recorded. Check the internet, then enter your PIN again.";
+
+/** Too many sign-ins from this till's address (429): Yetu made no session. */
+export const SIGNED_OUT_TOO_MANY = "too many sign-ins from this till just now. Wait a minute, then enter your PIN again.";
+
+/**
+ * "Yetu signed you out: …", from Yetu's refusal (its problem JSON, or null),
+ * or from the till's own reason (a string: the till's words only, never an
+ * answer's body).
+ */
+export function signedOutWords(refusal: string | object | null): string {
+  if (typeof refusal === "string") return `${SIGNED_OUT_PREFIX}${refusal}`;
+  const problem = refusal && typeof refusal === "object" ? (refusal as { code?: unknown; detail?: unknown; title?: unknown }) : {};
+  const code = typeof problem.code === "string" ? problem.code : "";
+  const own = typeof problem.detail === "string" && problem.detail.trim() ? problem.detail.trim()
+    : typeof problem.title === "string" && problem.title.trim() ? problem.title.trim() : "";
+  const reason = SIGNED_OUT_REASONS[code] ?? (own || SIGNED_OUT_REASONS.POS_SESSION_UNAUTHORIZED);
+  return `${SIGNED_OUT_PREFIX}${reason}`;
+}
+
+/**
+ * Without internet the till's kit counts wrong PINs itself, up to the limit
+ * Yetu sets in the kit (the same as Yetu's own: 5), then pauses the PIN.
+ * Its own count is said as it is; it is never added to the online pause.
+ */
+const KIT_PIN_REJECTED = "That PIN didn't match. Without internet, this till allows";
+export function kitPinRejectedWords(attemptsLeft: number): string {
+  if (attemptsLeft <= 0) return `${KIT_PIN_REJECTED} no more tries for now.`;
+  return `${KIT_PIN_REJECTED} ${attemptsLeft} more ${attemptsLeft === 1 ? "try" : "tries"} before it pauses your PIN.`;
+}
+
+const KIT_PIN_LOCKED = "Too many wrong PINs on this till. Without internet, try again in";
+export function kitPinLockedWords(untilMs: number, nowMs: number): string {
+  const minutes = Math.max(1, Math.ceil((untilMs - nowMs) / 60_000));
+  return `${KIT_PIN_LOCKED} ${minutes} ${minutes === 1 ? "minute" : "minutes"}, or reconnect to Yetu.`;
+}
+
+/** Messages made with words of their own (a count, a time, Yetu's sentence): shown as they are. */
+function wordedNotice(message: string): AccessNotice | null {
+  if (message.startsWith(SIGNED_OUT_PREFIX)) return { kind: "signed-out", tone: "danger", words: message };
+  if (message.startsWith(KIT_PIN_REJECTED)) return { kind: "kit-pin-rejected", tone: "danger", words: message };
+  if (message.startsWith(KIT_PIN_LOCKED)) return { kind: "kit-pin-locked", tone: "danger", words: message };
+  return null;
+}
+
 /** What a sign-in message means, in words. A message not listed is never shown as it came. */
 export function accessNotice(message: string | null | undefined): AccessNotice | null {
   if (!message) return null;
-  return MESSAGES[message] ?? SOMETHING_WRONG;
+  return MESSAGES[message] ?? wordedNotice(message) ?? SOMETHING_WRONG;
 }
+
+/** Said wherever a person chooses a new PIN: the till keeps a copy of it so sign-in works without internet (owner, 2026-11-21). */
+export const NO_BANK_PIN_WORDS = "Don't use your M-Pesa or bank PIN.";
 
 /**
  * The PIN screen's notice: a refused PIN reads differently for a person typed

@@ -27,6 +27,7 @@ import type { POSOrder } from "./lib/posContracts";
 import { REALTIME_BRIDGE_URL } from "./lib/env";
 import { createRealtimeSocket } from "./lib/peakSocket";
 import { getApiBaseUrl } from "./lib/peakConfig";
+import { signInKeyOf } from "./lib/operationalSession";
 import {
   createRealtimeCursorStorage,
   noPosCatchUp,
@@ -183,7 +184,7 @@ function PosShell() {
  * signs in, closed when the till locks. It sits above the shift check, so
  * opening the shift (or the check answering) never reconnects.
  */
-function RealtimeSession({ children }: { children: ReactNode }) {
+function RealtimeSession({ children, live }: { children: ReactNode; live: boolean }) {
   const queryClient = useQueryClient();
   const client = useMemo(
     () =>
@@ -196,7 +197,7 @@ function RealtimeSession({ children }: { children: ReactNode }) {
   );
 
   return (
-    <RealtimeProvider client={client} queryClient={queryClient}>
+    <RealtimeProvider client={client} queryClient={queryClient} live={live}>
       {children}
     </RealtimeProvider>
   );
@@ -267,7 +268,7 @@ function ReadyGate() {
  * enforced in `terminalRoute` / `shellStateOf` and their tests.
  */
 function AuthGate() {
-  const { phase, identity, session } = useDeviceSession();
+  const { phase, identity, session, serverSessionPending } = useDeviceSession();
   const mode = identity?.mode;
 
   // A device nobody has chosen a theme for follows its paired mode's default
@@ -305,7 +306,8 @@ function AuthGate() {
       // shift outcome — nothing to render here.
       // Banners render inside the shell (under its top bar) from here on.
       return (
-        <RealtimeSession key={session?.token ?? "signed-in"}>
+        // One connection for each sign-in: the same from the till opening on the PIN to Yetu's session arriving.
+        <RealtimeSession key={signInKeyOf(session) ?? session?.token ?? "signed-in"} live={!serverSessionPending}>
           <IdleLockOverlay />
           <ReadyGate />
         </RealtimeSession>

@@ -39,7 +39,7 @@ describe("production POS post-login bootstrap", () => {
 
     const result = await bootstrapOperationalSession("https://peak.example", session);
 
-    expect(result).toEqual({ catalog: { outletId: "outlet-1", outletName: "Main Bar", products: [] } });
+    expect(result).toEqual({ catalog: { outletId: "outlet-1", outletName: "Main Bar", products: [] }, catalogEtag: null });
     // The open orders come from the orders list, every page (useActiveOrders);
     // ?active=true, /terminals/{id}/offline-leases and /catalog/snapshots/{v}
     // are never asked (2026-10-27).
@@ -47,6 +47,16 @@ describe("production POS post-login bootstrap", () => {
     for (const [, init] of fetchMock.mock.calls) {
       expect(init).toEqual({ headers: { Authorization: "Bearer ops_live_token" } });
     }
+  });
+
+  // fbc-peak Task 3: behind Yetu's edge the tag is weak; it is kept exactly as it came, to be sent back.
+  it("keeps the menu's ETag exactly as Yetu sent it, a weak one included", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ outletId: "outlet-1", outletName: "Main Bar", products: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json", ETag: 'W/"9f2c1e"' },
+    })));
+    const result = await bootstrapOperationalSession("https://peak.example", session);
+    expect(result.catalogEtag).toBe('W/"9f2c1e"');
   });
 
   it("rejects catalog authority that does not match the authenticated outlet", async () => {

@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { StaffLoginRejectedError, humanDeviceError } from "../lib/deviceAuth";
 import { PinUnlock } from "./PinUnlock";
+import { kitPinLockedWords, kitPinRejectedWords, SIGNED_OUT_PREFIX, signedOutWords } from "../access/accessWords";
 
 const { unlock, store } = vi.hoisted(() => {
   let value: Record<string, unknown> = {};
@@ -281,6 +282,36 @@ describe("PIN entry", () => {
     expect(screen.getByTestId("pin-error")).toHaveTextContent("That staff number and PIN didn't match. Try again.");
   });
 
+  // Plan C: the till checked the PIN itself and opened; Yetu then refused the session.
+  it("says in Yetu's words that it signed the person out, as a problem to see", () => {
+    const words = signedOutWords({ code: "POS_PIN_UNAUTHORIZED" });
+    useDeviceSessionMock.mockReturnValue(baseSession({ roster: TWO, error: words }));
+    render(<PinUnlock />);
+    expect(words.startsWith(SIGNED_OUT_PREFIX)).toBe(true);
+    expect(screen.getByTestId("pin-error")).toHaveTextContent(words);
+  });
+
+  // Without internet the kit's own count is the only one: it is shown as it is, and never added to the online pause.
+  it("shows the till's own count of wrong PINs without internet, and its pause, never as the online pause", async () => {
+    store.set(baseSession({ roster: TWO }));
+    let left = 5;
+    unlock.mockImplementation(async () => {
+      left -= 1;
+      store.set({ ...store.get(), error: left > 0 ? kitPinRejectedWords(left) : kitPinLockedWords(Date.now() + 60_000, Date.now()) });
+    });
+    render(<PinUnlock />);
+    await userEvent.click(screen.getByTestId("roster-entry-00001"));
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await typePin("111111");
+      await waitFor(() => expect(unlock).toHaveBeenCalledTimes(attempt));
+    }
+    expect(screen.getByTestId("pin-error")).toHaveTextContent(kitPinRejectedWords(1));
+    await typePin("111111");
+    await waitFor(() => expect(unlock).toHaveBeenCalledTimes(5));
+    expect(screen.getByTestId("pin-error")).toHaveTextContent(kitPinLockedWords(Date.now() + 60_000, Date.now()));
+    expect(screen.getByTestId("pin-error")).not.toHaveTextContent("may be paused");
+  });
+
   it("tells a person whose session ended to carry on, as information", () => {
     useDeviceSessionMock.mockReturnValue(baseSession({ roster: TWO, error: "Session expired — enter your PIN again" }));
     render(<PinUnlock />);
@@ -410,6 +441,7 @@ describe("Forgot your PIN", () => {
     await forgot();
     expect(screen.getByRole("heading", { name: "Amina, choose your own six-digit PIN" })).toBeInTheDocument();
     expect(screen.getByText("Then type it again. The owner and General Manager will be told.")).toBeInTheDocument();
+    expect(screen.getByTestId("pin-no-bank-pin")).toHaveTextContent("Don't use your M-Pesa or bank PIN.");
     await typePin("204815");
     expect(screen.getByRole("heading", { name: "Type it again" })).toBeInTheDocument();
     expect(resetPin).not.toHaveBeenCalled();

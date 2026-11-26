@@ -46,8 +46,9 @@ export function createPosApi() {
     client,
 
     // ---- Catalog -----------------------------------------------------
-    getCatalog(): Promise<ApiResult<POSCatalog>> {
-      return client.GET<POSCatalog>("/api/v1/pos/catalog");
+    /** `etag`: the tag of the copy the till has; Yetu answers 304 while it is still the one. */
+    getCatalog(etag?: string | null): Promise<ApiResult<POSCatalog>> {
+      return client.GET<POSCatalog>("/api/v1/pos/catalog", etag ? { headers: { "If-None-Match": etag } } : undefined);
     },
     setProductAvailability(
       productId: string,

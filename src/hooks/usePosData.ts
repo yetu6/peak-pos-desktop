@@ -83,7 +83,10 @@ export function useOwnOrdersOnly(): boolean {
   const outletId = useOutletId();
   // Reads the catalog the till already loaded; never fetches it.
   const catalog = useQuery<POSCatalog>({ queryKey: ["pos", "catalog", propertyId, outletId], enabled: false });
-  return ownOrdersOnlyFor(permissions, catalog.data?.ownOrdersOnly);
+  // The menu is kept across a switch of person (Plan C). Its "only my orders"
+  // is Yetu's answer for whoever it was read for: never for someone else.
+  const readForThem = catalog.data && catalogTag(catalog.data)?.readFor === permissionsKey(permissions);
+  return ownOrdersOnlyFor(permissions, readForThem ? catalog.data?.ownOrdersOnly : undefined);
 }
 
 export function useHasCapability(code: string): boolean {
@@ -142,23 +145,98 @@ function rememberCatalog(propertyId: string | null, outletId: string | null, cat
 }
 
 /**
+ * What the till knows about the copy of the menu it holds: Yetu's ETag for it
+ * (asked with If-None-Match; Yetu's tag differs for each role, because "only
+ * my orders" does), and the permissions of the person it was read for. Kept
+ * beside the very object in the cache, so the two never disagree.
+ */
+interface CatalogTag {
+  etag: string | null;
+  readFor: string;
+}
+
+const catalogTags = new WeakMap<object, CatalogTag>();
+
+function catalogTag(catalog: POSCatalog): CatalogTag | undefined {
+  return catalogTags.get(catalog);
+}
+
+/** One person's permissions as one string, the same whatever order Yetu or the kit lists them in. */
+function permissionsKey(permissions: readonly string[] | undefined): string {
+  return [...(permissions ?? [])].sort().join(" ");
+}
+
+export function catalogQueryKey(propertyId: string, outletId: string) {
+  return ["pos", "catalog", propertyId, outletId] as const;
+}
+
+function isCatalogKey(key: readonly unknown[]): boolean {
+  return key[0] === "pos" && key[1] === "catalog";
+}
+
+/**
  * The menu sign-in has just read, kept as the one the till sells from
  * (2026-11-05: at Casanova it was read twice in a sign-in, each read a trip
  * to Yetu). The selling screen then reads it again only once it is stale.
+ * `etag`: Yetu's tag for it; `permissions`: of the person it was read for.
  */
-export function keepSignInCatalog(queryClient: QueryClient, propertyId: string, outletId: string, catalog: POSCatalog): void {
+export function keepSignInCatalog(
+  queryClient: QueryClient,
+  propertyId: string,
+  outletId: string,
+  catalog: POSCatalog,
+  tag: { etag?: string | null; permissions?: readonly string[] } = {},
+): void {
   rememberCatalog(propertyId, outletId, catalog);
-  queryClient.setQueryData(["pos", "catalog", propertyId, outletId], catalog);
+  catalogTags.set(catalog, { etag: tag.etag ?? null, readFor: permissionsKey(tag.permissions) });
+  queryClient.setQueryData(catalogQueryKey(propertyId, outletId), catalog);
+}
+
+/** Whether the till already holds this outlet's menu (from an earlier sign-in). */
+export function hasKeptCatalog(queryClient: QueryClient, propertyId: string, outletId: string): boolean {
+  return queryClient.getQueryData(catalogQueryKey(propertyId, outletId)) !== undefined;
+}
+
+/**
+ * A person leaves the till: everything read for them goes (orders,
+ * approvers, the shift, every mutation), but the menu stays for the next
+ * person (Plan C). A menu still being read for the one who left is stopped,
+ * so their answer never lands in the kept copy; the next person asks again.
+ */
+export function forgetPersonData(queryClient: QueryClient): void {
+  void queryClient.cancelQueries({ predicate: (query) => isCatalogKey(query.queryKey) });
+  queryClient.removeQueries({ predicate: (query) => !isCatalogKey(query.queryKey) });
+  queryClient.getMutationCache().clear();
+}
+
+/** A new person at the till: the kept menu is asked for again, with its tag (a 304 keeps it). */
+export function revalidateCatalog(queryClient: QueryClient): void {
+  void queryClient.invalidateQueries({ predicate: (query) => isCatalogKey(query.queryKey) });
 }
 
 export function useCatalog() {
   const propertyId = usePropertyId();
   const outletId = useOutletId();
+  const queryClient = useQueryClient();
   return useQuery({
-    queryKey: ["pos", "catalog", propertyId, outletId],
+    queryKey: catalogQueryKey(propertyId, outletId),
     queryFn: async () => {
-      const catalog = await unwrap(createPosApi().getCatalog());
+      // The session this read goes out under; its token (and Yetu's own permissions) arrive with it.
+      const session = getOperationalSession();
+      const kept = queryClient.getQueryData<POSCatalog>(catalogQueryKey(propertyId, outletId));
+      const tag = kept ? catalogTag(kept) : undefined;
+      const result = await createPosApi().getCatalog(tag?.etag);
+      // (A test's stand-in for the API may answer without the response itself.)
+      const response = result.response as Response | undefined;
+      if (response?.status === 304) {
+        if (!kept || !tag) throw new Error("Yetu said the menu has not changed, but the till no longer holds it.");
+        // Yetu's copy for this person is the one the till has.
+        catalogTags.set(kept, { etag: tag.etag, readFor: permissionsKey(session?.permissions) });
+        return kept;
+      }
+      const catalog = await unwrap(Promise.resolve(result));
       rememberCatalog(propertyId ?? null, outletId ?? null, catalog);
+      catalogTags.set(catalog, { etag: response?.headers?.get("ETag") ?? null, readFor: permissionsKey(session?.permissions) });
       return catalog;
     },
     retry: false,

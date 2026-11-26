@@ -59,3 +59,40 @@ export const PAIRING_STEPS: readonly string[] = [
  * the code keeps them in both themes (its card is white too).
  */
 export const QR_COLOURS = { dark: "#000000", light: "#ffffff" } as const;
+
+/**
+ * access.signInKitRefreshMs: how often a till asks Yetu for its sign-in kit
+ * again (Plan C), beside each roster event and each start. A roster event can
+ * be missed (the line was down); this bounds how long a till keeps signing
+ * someone in on its own check after the office removed them, or keeps
+ * refusing a new PIN from another till before asking Yetu (Yetu still has the
+ * last word on every sign-in). Five minutes is 288 small requests a day per
+ * till, far below Yetu's 600 an hour for each till.
+ */
+export const SIGN_IN_KIT_REFRESH_MS = 5 * 60_000;
+
+/**
+ * access.keptSessionMinLeftMs: switching back reuses the person's own Yetu
+ * session only while it has at least this long left; one about to end would
+ * sign them out in the middle of a sale, so a new one is made instead.
+ */
+export const KEPT_SESSION_MIN_LEFT_MS = 60_000;
+
+/**
+ * access.keptSessionIdleMs: and only while it was last used less than this
+ * long ago. Yetu ends a session nobody used for 30 minutes (fbc-peak
+ * pos_resolve_staff_session, migrations/00011: last_seen_at > now() -
+ * interval '30 minutes'), so one kept longer would open the till and then
+ * sign the person out. 25 minutes leaves 5 for the till's clock and the
+ * answer's trip; past it the till still opens at once on the kit, with a new
+ * session made behind it.
+ */
+export const KEPT_SESSION_IDLE_MS = 25 * 60_000;
+
+/**
+ * access.challengeReuseMinLeftMs: the sign-in uses the challenge the lock
+ * screen already fetched (one round trip instead of two) only while it has at
+ * least this long left, so it has not run out by the time Yetu reads it (a
+ * challenge lives 2 minutes; a round trip from Tanzania is about 280 ms).
+ */
+export const CHALLENGE_REUSE_MIN_LEFT_MS = 15_000;

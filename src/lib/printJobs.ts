@@ -1,6 +1,7 @@
 import { PRINT_RECOVERY_WORDS } from "../print/printQueueWords";
 import { getApiBaseUrl } from "./peakConfig";
-import { getOperationalSession } from "./operationalSession";
+import { getOperationalSession, sessionForRequest, type OperationalSession } from "./operationalSession";
+import { noteSessionAnswer } from "./api";
 import { restRequestHeaders } from "./restAuth";
 import { devIdentityFromEnv, type DevIdentity } from "./env";
 import {
@@ -48,11 +49,21 @@ function tryDevIdentity(): DevIdentity | null {
   }
 }
 
-function headers(): Record<string, string> {
+function headers(session: OperationalSession | null): Record<string, string> {
   return {
-    ...restRequestHeaders(getOperationalSession(), tryDevIdentity()),
+    ...restRequestHeaders(session, tryDevIdentity()),
     "Idempotency-Key": crypto.randomUUID(),
   };
+}
+
+/** A refusal's body as Yetu wrote it (its problem JSON), for the words when it ends a session. */
+function problemFrom(body: string): object | null {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 class PrintJobRequestError extends Error {
@@ -66,12 +77,16 @@ class PrintJobRequestError extends Error {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  // As every request: one made just after the PIN waits for Yetu's session (api.ts).
+  const sentUnder = await sessionForRequest();
   const response = await yetuFetch(`${getApiBaseUrl()}${path}`, {
     ...init,
-    headers: { ...headers(), ...(init.headers as Record<string, string> | undefined) },
+    headers: { ...headers(sentUnder?.session ?? null), ...(init.headers as Record<string, string> | undefined) },
   });
+  if (response.ok) noteSessionAnswer(sentUnder, response.status, null);
   if (!response.ok) {
     const body = await response.text();
+    noteSessionAnswer(sentUnder, response.status, problemFrom(body));
     throw new PrintJobRequestError(response.status, body || `Print job request failed (${response.status})`);
   }
   if (response.status === 204) return undefined as T;

@@ -12,7 +12,11 @@ export class DeviceNotApprovedError extends Error {
 }
 
 export class StaffLoginRejectedError extends Error {
-  constructor(message = "Device or credentials were not accepted") {
+  constructor(
+    message = "Device or credentials were not accepted",
+    /** Yetu's refusal as it came (its problem answer), for the words when it signs someone out. */
+    readonly problem: { code?: string; detail?: string } | null = null,
+  ) {
     super(message);
     this.name = "StaffLoginRejectedError";
   }
@@ -369,12 +373,16 @@ export async function fetchStaffRoster(
   return (await fetchLockScreen(baseUrl, terminalId, deviceCredential)).staff;
 }
 
-/** The lock screen's staff list and the till's names (F-252), from one challenge. */
+/**
+ * The lock screen's staff list and the till's names (F-252), from one
+ * challenge. The challenge itself comes back too: the next sign-in signs it
+ * instead of asking for another (Plan C: one round trip after the PIN).
+ */
 export async function fetchLockScreen(
   baseUrl: string,
 	terminalId: string,
 	deviceCredential = terminalId,
-): Promise<{ staff: RosterEntry[]; place: TillPlace }> {
+): Promise<{ staff: RosterEntry[]; place: TillPlace; challenge?: DeviceChallenge }> {
   try {
 		const challenge = await issueChallenge(baseUrl, terminalId, deviceCredential);
     if (!challenge) return { staff: [], place: {} };
@@ -385,6 +393,7 @@ export async function fetchLockScreen(
         needsSetup: entry.needsSetup === true,
       })),
       place: placeFrom(challenge),
+      challenge,
     };
   } catch {
     return { staff: [], place: {} };
@@ -401,26 +410,43 @@ export interface DeviceProof {
   signChallenge?: (nonce: string) => Promise<string>;
   /** True when this till already completed pairing. A 401 challenge is then revocation. */
   previouslyApproved?: boolean;
+  /**
+   * A challenge Yetu gave this till moments ago (the lock screen's), unused
+   * and with time left: signed instead of asking for a new one.
+   */
+  challenge?: DeviceChallenge;
 }
 
-/** A fresh challenge from Yetu, signed by this till. */
+/** A challenge from Yetu (the one given, else a fresh one), signed by this till. */
 async function signedChallenge(args: DeviceProof): Promise<{ challengeId: string; signature: string }> {
 	const terminalId = args.terminalId ?? "";
 	const credential = args.deviceCredential ?? args.deviceCode;
-	const challenge = await issueChallenge(args.baseUrl, terminalId, credential);
+	const challenge = args.challenge ?? (await issueChallenge(args.baseUrl, terminalId, credential));
   if (!challenge) {
     if (args.previouslyApproved) throw new DeviceRevokedError();
     throw new DeviceNotApprovedError();
   }
-  let signature: string;
-  if (args.signChallenge) {
-    signature = await args.signChallenge(challenge.nonce);
-  } else if (args.privateKeyPkcs8) {
-    signature = await signChallengeNonce(args.privateKeyPkcs8, challenge.nonce);
-  } else {
-    throw new Error("Device signing authority is unavailable");
-  }
-  return { challengeId: challenge.challengeId, signature };
+  return { challengeId: challenge.challengeId, signature: await signNonce(args, challenge.nonce) };
+}
+
+/** The till's device key signs a challenge's nonce: natively in the till, with the test key elsewhere. */
+async function signNonce(args: DeviceProof, nonce: string): Promise<string> {
+  if (args.signChallenge) return args.signChallenge(nonce);
+  if (args.privateKeyPkcs8) return signChallengeNonce(args.privateKeyPkcs8, nonce);
+  throw new Error("Device signing authority is unavailable");
+}
+
+/**
+ * Proof that this till holds its device key, for a request that carries no
+ * staff session (the sign-in kit): a fresh device challenge from Yetu, used
+ * once, signed with the key. The same proof POST /pos/sessions takes; never
+ * the lock screen's challenge, which the next sign-in signs. Null: Yetu gave
+ * no challenge (401), so it no longer knows this till.
+ */
+export async function proveDeviceKey(args: DeviceProof): Promise<{ challengeId: string; signature: string } | null> {
+  const challenge = await issueChallenge(args.baseUrl, args.terminalId ?? "", args.deviceCredential ?? args.deviceCode);
+  if (!challenge) return null;
+  return { challengeId: challenge.challengeId, signature: await signNonce(args, challenge.nonce) };
 }
 
 export async function createStaffSession(args: DeviceProof & {
@@ -445,7 +471,9 @@ export async function createStaffSession(args: DeviceProof & {
   if (response.status === 401) {
     const problem = await readProblem(response);
     if (problem.code === "POS_SETUP_CODE_EXPIRED") throw new StaffSetupCodeExpiredError();
-    throw new StaffLoginRejectedError();
+    // The lock screen's challenge was spent or ran out: Yetu checked no PIN, so ask once with a fresh one.
+    if (problem.code === "POS_CHALLENGE_INVALID" && args.challenge) return createStaffSession({ ...args, challenge: undefined });
+    throw new StaffLoginRejectedError(undefined, problem);
   }
   if (response.status === 429) throw new StaffLoginRateLimitedError(await retryAfterSecondsOf(response));
   if (response.status === 409 && !args.newPin) {

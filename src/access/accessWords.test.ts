@@ -20,7 +20,13 @@ import {
   countdownWords,
   groupPairingCode,
   offlineReadinessWords,
+  kitPinLockedWords,
+  kitPinRejectedWords,
   pinNotice,
+  SIGNED_OUT_NO_ANSWER,
+  SIGNED_OUT_PREFIX,
+  SIGNED_OUT_TOO_MANY,
+  signedOutWords,
 } from "./accessWords";
 
 const root = process.cwd();
@@ -83,6 +89,31 @@ describe("every message the sign-in code can show has plain words", () => {
     }
     // The originals do use them, which is why they are reworded.
     expect(KNOWN_PROVIDER_MESSAGES.filter((message) => NOT_PLAIN.test(message)).length).toBeGreaterThan(5);
+  });
+
+  // Plan C: the till's own words for a sign-out by Yetu, and for the kit's count without internet.
+  it("says a sign-out by Yetu and the till's own PIN count in plain words, shown as they are", () => {
+    const codes = ["POS_PIN_UNAUTHORIZED", "POS_CHALLENGE_INVALID", "POS_SESSION_UNAUTHORIZED", "SESSION_EXPIRED", "UNAUTHENTICATED", "DEVICE_REVOKED", "POS_DEVICE_UNAUTHORIZED", "SOMETHING_NEW"];
+    const worded = [
+      ...codes.map((code) => signedOutWords({ code })),
+      signedOutWords(SIGNED_OUT_NO_ANSWER),
+      signedOutWords(SIGNED_OUT_TOO_MANY),
+      kitPinRejectedWords(4),
+      kitPinRejectedWords(1),
+      kitPinRejectedWords(0),
+      kitPinLockedWords(Date.now() + 90_000, Date.now()),
+    ];
+    for (const words of worded) {
+      expect(words, words).not.toMatch(NOT_PLAIN);
+      expect(accessNotice(words)?.words, words).toBe(words);
+      expect(accessNotice(words)?.kind, words).not.toBe("pin-rejected");
+    }
+    // Yetu's own sentence, when it is not one written for engineers.
+    expect(signedOutWords({ code: "STAFF_SUSPENDED", detail: "You were suspended by the owner." })).toBe(
+      `${SIGNED_OUT_PREFIX}You were suspended by the owner.`,
+    );
+    expect(signedOutWords({ code: "POS_SESSION_UNAUTHORIZED", detail: "Sign in again on the registered terminal." })).not.toMatch(NOT_PLAIN);
+    expect(kitPinLockedWords(Date.now() + 90_000, Date.now())).toContain("2 minutes");
   });
 });
 

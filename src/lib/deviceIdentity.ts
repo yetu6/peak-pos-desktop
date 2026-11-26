@@ -25,6 +25,14 @@ export interface DeviceIdentityRecord {
   outletName?: string;
 	terminalId?: string;
 	deviceCredential?: string;
+  /**
+   * Where this till sells, as Yetu's last session here said (Plan C): the
+   * sign-in kit names the people, not the place, so a till that has signed
+   * somebody in before can open for the next person on its own check.
+   */
+  propertyId?: string;
+  outletId?: string;
+  tenantId?: string;
 }
 
 export interface SecretStore {
@@ -87,6 +95,9 @@ export function persistableIdentity(record: DeviceIdentityRecord): DeviceIdentit
     outletName: record.outletName,
 	terminalId: record.terminalId,
 	deviceCredential: record.deviceCredential,
+    propertyId: record.propertyId,
+    outletId: record.outletId,
+    tenantId: record.tenantId,
   };
 }
 
